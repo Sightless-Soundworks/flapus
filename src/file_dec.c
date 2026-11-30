@@ -420,17 +420,21 @@ static void fl_shape_dither_toshort(fl_shapestate *ss, short *o, const float *in
 }
 
 /* Converts one chunk and passes it on: 16-bit with soft clip and dither as in opusdec,
-   24/32-bit with soft clip and rounding, or float as decoded (opusdec --float). */
+   24/32-bit with soft clip and rounding, or float as decoded (opusdec --float). Dither
+   runs 8 channels at a time (ss[0] for channels 0-7, and so on), as in convert.c. */
 static int fl_emit_chunk(fl_sink *sink, float *pcm, int n, int C, float *clipmem, fl_shapestate *ss, int dither,
                          int bits, fl_i64 *written) {
    short *out;
+   float *g;
    fl_i32 *v;
-   int i, ret;
+   int i, c, k, ret;
    if (n > 0 && bits) lo_opus_pcm_soft_clip(pcm, n, C, clipmem);
    out = (short*)malloc(sizeof(short)*(n > 0 ? n*C : 1));
+   g = (float*)malloc(sizeof(float)*(n > 0 ? n*C : 1));
    v = (fl_i32*)malloc(sizeof(fl_i32)*(n > 0 ? n*C : 1));
-   if (!out || !v) {
+   if (!out || !g || !v) {
       free(out);
+      free(g);
       free(v);
       return FL_ERR_ALLOC;
    }
@@ -438,13 +442,21 @@ static int fl_emit_chunk(fl_sink *sink, float *pcm, int n, int C, float *clipmem
    else if (bits > 16) {
       double scale = bits == 32 ? 2147483648.0 : 8388608.0;
       for (i = 0; i < n*C; i++) v[i] = (fl_i32)lrint(FL_MAX(-scale, FL_MIN(pcm[i]*scale, scale-1)));
+   } else if (dither) {
+      for (c = 0; c < C; c += 8) {
+         int m = FL_MIN(8, C-c);
+         for (i = 0; i < n; i++)
+            for (k = 0; k < m; k++) g[i*m+k] = pcm[i*C+c+k];
+         fl_shape_dither_toshort(&ss[c/8], out, g, n, m);
+         for (i = 0; i < n; i++)
+            for (k = 0; k < m; k++) v[i*C+c+k] = out[i*m+k];
+      }
    } else {
-      if (dither) fl_shape_dither_toshort(ss, out, pcm, n, C);
-      else for (i = 0; i < n*C; i++) out[i] = (short)fl_float2int(FL_MAX(-32768, FL_MIN(pcm[i]*32768.f, 32767)));
-      for (i = 0; i < n*C; i++) v[i] = out[i];
+      for (i = 0; i < n*C; i++) v[i] = fl_float2int(FL_MAX(-32768, FL_MIN(pcm[i]*32768.f, 32767)));
    }
    ret = n > 0 ? sink->write(sink, v, n) : FL_OK;
    free(out);
+   free(g);
    free(v);
    if (ret != FL_OK) return ret;
    *written += n;
@@ -457,10 +469,10 @@ typedef struct {
    int C, rate, dither, bits;  /* bits: 16, 24, 32, or 0 for float */
    fl_resampler rs;
    int have_rs;
-   float clipmem[8];
-   fl_shapestate ss;
+   float *clipmem;        /* C entries */
+   fl_shapestate *ss;     /* one per 8 channels */
    fl_i64 link_read, link_out, written;
-   float buf[1024*8];
+   float *buf, *zeros;    /* resampler output (1024 frames), silence to drain it (100) */
 } fl_opus_out;
 
 static int fl_audio_write(fl_opus_out *w, float *pcm, int frame_size) {
@@ -485,7 +497,7 @@ static int fl_audio_write(fl_opus_out *w, float *pcm, int frame_size) {
       }
       if (maxout > 0) {
          fl_i64 before = w->written;
-         int r = fl_emit_chunk(w->sink, output, out_len, C, w->clipmem, &w->ss, w->dither, w->bits, &w->written);
+         int r = fl_emit_chunk(w->sink, output, out_len, C, w->clipmem, w->ss, w->dither, w->bits, &w->written);
          if (r != FL_OK) return r;
          w->link_out += w->written-before;
          maxout -= w->written-before;
@@ -493,7 +505,8 @@ static int fl_audio_write(fl_opus_out *w, float *pcm, int frame_size) {
          /* dither state is still updated for empty chunks */
          if (w->dither && w->bits == 16) {
             short dummy[1];
-            fl_shape_dither_toshort(&w->ss, dummy, output, 0, C);
+            int c;
+            for (c = 0; c < C; c += 8) fl_shape_dither_toshort(&w->ss[c/8], dummy, output, 0, FL_MIN(8, C-c));
          }
       }
    } while (frame_size > 0 && maxout > 0);
@@ -503,11 +516,9 @@ static int fl_audio_write(fl_opus_out *w, float *pcm, int frame_size) {
 /* Drains the resampler with filt_len/2 zeros (opusdec drain_resampler). */
 static int fl_drain_resampler(fl_opus_out *w) {
    int drain = w->rs.filt_len/2;
-   float zeros[100*8];
-   memset(zeros, 0, sizeof(zeros));
    do {
       int tmp = FL_MIN(drain, 100);
-      int r = fl_audio_write(w, zeros, tmp);
+      int r = fl_audio_write(w, w->zeros, tmp);
       if (r != FL_OK) return r;
       drain -= tmp;
    } while (drain > 0);
@@ -827,6 +838,10 @@ static void fl_opus_close(fl_source *s) {
    fl_format_free(&o->base.fmt);
    if (o->w) {
       if (o->w->have_rs) fl_resampler_free(&o->w->rs);
+      free(o->w->clipmem);
+      free(o->w->ss);
+      free(o->w->buf);
+      free(o->w->zeros);
       free(o->w);
    }
    fl_opus_ms_decoder_destroy(o->dec);
@@ -902,14 +917,18 @@ static int fl_opus_open(fl_inbuf *in, const fl_options *opt, fl_source **out) {
    if (rate < 8000 || rate > 192000) rate = 48000;
    o->rate = rate;
    o->C = o->force_stereo ? 2 : o->heads[0].channels;
-   if (o->C > 8) {
-      ret = FL_ERR_UNSUPPORTED;  /* output state holds at most 8 channels */
-      goto fail;
-   }
    o->w = w = (fl_opus_out*)calloc(1, sizeof(*w));
    o->pcm = (float*)malloc(sizeof(float)*5760*maxC);
    o->tmp = (float*)malloc(sizeof(float)*5760*o->C);
    if (!w || !o->pcm || !o->tmp) {
+      ret = FL_ERR_ALLOC;
+      goto fail;
+   }
+   w->clipmem = (float*)calloc(o->C, sizeof(float));
+   w->ss = (fl_shapestate*)calloc((o->C+7)/8, sizeof(fl_shapestate));
+   w->buf = (float*)malloc(sizeof(float)*1024*o->C);
+   w->zeros = (float*)calloc(100*o->C, sizeof(float));
+   if (!w->clipmem || !w->ss || !w->buf || !w->zeros) {
       ret = FL_ERR_ALLOC;
       goto fail;
    }
@@ -921,9 +940,11 @@ static int fl_opus_open(fl_inbuf *in, const fl_options *opt, fl_source **out) {
    w->rate = rate;
    w->dither = opt->dither;
    w->bits = opt->as_float ? 0 : opt->bits ? opt->bits : 16;
-   w->ss.fs = rate;
-   w->ss.mute = 960;
-   w->ss.rngseed = 22222;
+   for (i = 0; i < (o->C+7)/8; i++) {
+      w->ss[i].fs = rate;
+      w->ss[i].mute = 960;
+      w->ss[i].rngseed = 22222;
+   }
    fmt->channels = o->C;
    fmt->rate = rate;
    fmt->bits = fmt->container_bits = opt->as_float ? 32 : opt->bits ? opt->bits : 16;
