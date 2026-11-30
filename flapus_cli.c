@@ -222,6 +222,20 @@ static int input_format(const char *path, const fl_options *opt, int *ogg, long 
    return fmt;
 }
 
+/* 1 if the input file has float samples (stdin cannot be opened a second time). */
+static int float_input(const char *path, const fl_options *opt) {
+   fl_options o = *opt;
+   fl_reader *r;
+   fl_info info;
+   int err;
+   if (fl_is_std(path)) return 0;
+   o.progress = NULL;
+   if (!(r = fl_reader_open(path, &o, &err))) return 0;
+   fl_reader_info(r, &info);
+   fl_reader_close(r);
+   return info.is_float;
+}
+
 /* Parses a whole number in [lo, hi]. */
 static int get_int(const char *opt, const char *s, long lo, long hi, int *out) {
    char *end;
@@ -468,8 +482,12 @@ static int run(int argc, char **argv) {
       else if (ps.shown) eprintf("\n");
    }
    if (ret != FL_OK) {
+      int flac_out = (opt.format ? opt.format : fl_format_from_name(out_path)) == FL_FORMAT_FLAC;
       eprintf("Error: %s%s\n", fl_error_text(ret),
               ret == FL_ERR_TOO_LARGE ? "; --remove-tags leaves them out" :
+              ret == FL_ERR_UNSUPPORTED && flac_out && opt.as_float ? "; FLAC holds integer samples, so --float is for WAV output" :
+              ret == FL_ERR_UNSUPPORTED && flac_out && !opt.bits && float_input(in_path, &opt) ?
+                 "; FLAC holds integer samples, so float input needs --bits 16, 24 or 32" :
               ret != FL_ERR_CHECKSUM ? "" : in_place ? " (the input file was left unchanged)" : " (output written anyway)");
       return 1;
    }
