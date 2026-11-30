@@ -60,7 +60,7 @@ static void fl_oggp_flush(fl_oggp *o) {
       if (p->lacing_size > 255) {
          size_t bytes = 0;
          int i;
-         for (i = 0; i < 255; i++) bytes += o->lacing[o->lacing_begin+1];
+         for (i = 0; i < 255; i++) bytes += o->lacing[o->lacing_begin+i];
          p->buf_size = bytes;
          p->lacing_size = 255;
          p->granulepos = (fl_u64)-1;

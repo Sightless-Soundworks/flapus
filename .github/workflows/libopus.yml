@@ -1,0 +1,76 @@
+name: libopus
+
+# Once a week (and on demand from the Actions tab): if libopus main has a newer commit
+# than the submodule third_party/opus, moves the submodule to it, generates
+# src/libopus.c and flapus.h again, pushes that as one commit to the branch
+# libopus-update, opens a pull request from it (or updates the open one) and starts the
+# build workflow there. Nothing is merged or released; that stays with you.
+#
+# The branch belongs to this workflow: for a newer libopus it is pushed again from main,
+# and anything else on it is lost.
+#
+# Needs, once, in the repository settings: Actions > General > Workflow permissions >
+# "Allow GitHub Actions to create and approve pull requests".
+
+on:
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: libopus-update
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BRANCH: libopus-update
+    steps:
+      # The full history with tags: the generator takes the version from git describe.
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+          fetch-depth: 0
+      - name: Move the submodule, generate, push
+        id: update
+        run: |
+          git -C third_party/opus fetch -q --tags origin main:refs/remotes/origin/main
+          new=$(git -C third_party/opus rev-parse origin/main)
+          if [ "$new" = "$(git rev-parse HEAD:third_party/opus)" ]; then echo "libopus is up to date"; exit 0; fi
+          # The branch has this commit already (its pull request is open, or was closed
+          # without merging): nothing to do.
+          if git fetch -q origin "$BRANCH" 2>/dev/null && [ "$new" = "$(git rev-parse FETCH_HEAD:third_party/opus)" ]; then
+            echo "$BRANCH already has $new"; exit 0
+          fi
+          git -C third_party/opus checkout -q "$new"
+          python3 tools/gen_libopus.py
+          python3 tools/amalgamate.py
+          version=$(git -C third_party/opus describe --tags --match 'v*' | sed 's/^v//')
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -q -C "$BRANCH"
+          git add third_party/opus src/libopus.c flapus.h
+          git commit -q -m "libopus $version"
+          git push -q -f origin "$BRANCH"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      # A pull request or push by this workflow's token starts no other workflow; a
+      # workflow_dispatch does, so the build runs on the branch and shows on its commit.
+      - name: Pull request and build
+        if: steps.update.outputs.version != ''
+        env:
+          VERSION: ${{ steps.update.outputs.version }}
+        run: |
+          title="libopus $VERSION"
+          body="Moves third_party/opus to libopus $VERSION and generates src/libopus.c and flapus.h again (made by .github/workflows/libopus.yml). Before merging, run test/grid.sh and test/run_dec.sh with reference tools built from this commit (see NOTES.md)."
+          if [ -n "$(gh pr list --head "$BRANCH" --state open --json number --jq '.[].number')" ]; then
+            gh pr edit "$BRANCH" --title "$title" --body "$body"
+          else
+            gh pr create --head "$BRANCH" --base "${{ github.event.repository.default_branch }}" --title "$title" --body "$body"
+          fi
+          gh workflow run build.yml --ref "$BRANCH"

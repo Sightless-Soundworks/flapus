@@ -1,9 +1,0 @@
-# Once a week: if libopus main has a newer commit than third_party/opus, opens a pull
-# request that moves the submodule to it (nothing is merged or released). The libopus
-# job of build.yml fails on it until src/libopus.c is generated again (see NOTES.md).
-version: 2
-updates:
-  - package-ecosystem: gitsubmodule
-    directory: /
-    schedule:
-      interval: weekly

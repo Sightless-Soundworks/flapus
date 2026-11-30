@@ -106,11 +106,14 @@ float and double, as written there.
 ### Updating libopus
 
 The submodule follows libopus `main` (`branch = main` in `.gitmodules`). Once a week
-Dependabot compares the submodule's commit with the newest commit of `main`; if there
-is a newer one, it opens a pull request that moves the submodule to it and changes
-nothing else. It merges nothing and releases nothing. The `libopus` job of the workflow
-fails on that pull request until `src/libopus.c` is generated again and pushed to it.
-To update, on that pull request's branch or on any other:
+`.github/workflows/libopus.yml` compares the submodule's commit with the newest commit
+of `main`; if there is a newer one, it moves the submodule to it, generates
+`src/libopus.c` and `flapus.h` again, and opens a pull request from the branch
+`libopus-update` (or updates the open one), on which the build workflow runs. It merges
+nothing and releases nothing. It can also be started by hand from the Actions tab, and
+it needs, once, "Allow GitHub Actions to create and approve pull requests" in the
+repository settings (Actions > General). The `libopus` job of the build workflow fails
+wherever `src/libopus.c` does not match the submodule. To update by hand:
 
 ```bash
 git submodule update --init --remote third_party/opus   # or check out a commit there
