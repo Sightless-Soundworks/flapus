@@ -61,7 +61,7 @@ extern "C" {
 /* Version, set only here in src/api.h. FLAPUS_VERSION is "MAJOR.MINOR", plus ".PATCH"
    if PATCH is not 0. */
 #define FLAPUS_VERSION_MAJOR 2
-#define FLAPUS_VERSION_MINOR 1
+#define FLAPUS_VERSION_MINOR 2
 #define FLAPUS_VERSION_PATCH 0
 
 #define FLAPUS_STR_(x) #x
@@ -40427,6 +40427,10 @@ static int fl_opus_start(fl_sink *s, const fl_format *f) {
          ret = FL_ERR_ALLOC;
          goto done;
       }
+   }
+   if (!e->st) {
+      ret = err;
+      goto done;
    }
    fl_msenc_setup(e->st, opt, IMAX(8, IMIN(24, f->container_bits)));
    e->frame_size_request = e->st->duration;

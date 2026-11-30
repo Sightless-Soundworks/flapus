@@ -23,7 +23,6 @@ flapus_cli.c       command line tool
 src/               library sources (see NOTES.md for the file map)
 tools/             amalgamate.py, comparison scripts, the libopus generator
 test/              regression scripts and test signals
-third_party/opus   libopus (git submodule), the source of src/libopus.c
 NOTES.md           implementation notes (libopus generation and updates, FLAC encoder design)
 LICENSE            BSD license and upstream copyright notices
 ```
@@ -52,53 +51,27 @@ cl /O2 flapus_cli.c                              # MSVC
 python tools/amalgamate.py
 ```
 
-- Building needs nothing outside the repository and no submodule: the libopus code is
-  already in `src/libopus.c` and so in `flapus.h`, and is compiled into flapus like the
-  rest. The submodule `third_party/opus` (`git submodule update --init`) is only the
-  source that `tools/gen_libopus.py` reads to write `src/libopus.c` again, for example
-  for a newer libopus (see NOTES.md).
+- The libopus code is part of `src/libopus.c` and so of `flapus.h`, and is compiled into
+  flapus like the rest: building needs nothing else.
 
-## Official builds
+### Windows
 
-[`.github/workflows/build.yml`](.github/workflows/build.yml) builds the command line
-tool on every push:
-
-| File | System | Built with |
-|------|--------|------------|
-| `flapus-windows-x86.exe`, `flapus-windows-x64.exe` | Windows (also older versions) | w64devkit 2.11.0, pinned by sha256 |
-| `flapus-linux-x64`, `flapus-linux-arm64` | Linux, static (no shared libraries at all) | GCC with musl |
-| `flapus-macos-x64`, `flapus-macos-arm64` | macOS 10.13 and later, Intel and Apple Silicon | Apple Clang |
-
-- **Compatibility:** the Windows exes import only `KERNEL32.dll` and `msvcrt.dll`. The
-  x86 build needs a CPU with SSE2. The Linux files run on any distribution.
-- **Checks:** the workflow verifies that `flapus.h` matches `src/` and `src/libopus.c`
-  matches the libopus submodule, checks the imports
-  and the subsystem version of the Windows exes, and runs the tests on every system. An
-  extra MSVC build is tested the same way, but not published.
-- **Same output everywhere:** every build, MSVC included, encodes deterministic test
-  signals (`tools/testsignal.py`) to Opus and FLAC, decodes some of the Opus files
-  again, and the workflow fails unless all of them wrote exactly the same files.
-- **Release:** a push to `main` with a new version publishes all six files and
-  `flapus.h` as the release `V<version>` (for example `V1.2`), with the commits since
-  the previous release as release notes. A push that keeps the version publishes
-  nothing. Each workflow run also keeps the files as artifacts.
-
-The Windows builds are reproducible: the same commit and devkit give the same exe, byte
-for byte, on any machine. To check a release, build it in the devkit shell and compare
-with the SHA-256 that GitHub shows next to each release asset:
+With w64devkit, these flags give an exe that imports only `KERNEL32.dll` and
+`msvcrt.dll` (so it also runs on older Windows versions) and is reproducible: the same
+sources and devkit give the same exe, byte for byte, on any machine.
 
 ```bash
 gcc -O2 -ffp-contract=off -msse2 -mfpmath=sse \
     -fno-ident -s -Wl,--no-insert-timestamp -Wl,--gc-sections -o flapus-windows-x86.exe flapus_cli.c
 ```
 
-For x64, leave out `-msse2 -mfpmath=sse`. `flapus --version` shows the version, whether
-the Opus encoder is built in (with the libopus version), the target and the compiler.
-The version is also `FLAPUS_VERSION` in `flapus.h`.
+For x64, leave out `-msse2 -mfpmath=sse`. The x86 build needs a CPU with SSE2.
 
-To release a new version, change `FLAPUS_VERSION_MAJOR`, `FLAPUS_VERSION_MINOR` or
-`FLAPUS_VERSION_PATCH` in `src/api.h` (1, 1, 0 is version 1.1), run
-`python tools/amalgamate.py` and push both files to `main`.
+### Version
+
+`flapus --version` shows the version, whether the Opus encoder is built in (with the
+libopus version), the target and the compiler. The version is also `FLAPUS_VERSION` in
+`flapus.h`.
 
 ## Command line
 
@@ -233,10 +206,10 @@ libopus sources by `tools/gen_libopus.py`: the float encoder and decoder as they
 with only the plain C code paths (no SIMD intrinsics, no run-time CPU detection), every
 name prefixed and static, and what flapus does not use left out. Encoder and decoder
 share one copy of the common code; `FLAPUS_NO_ENCODER` leaves out the rest. The sources
-are the submodule `third_party/opus`, which is kept at the newest commit of libopus
-`main`, usually ahead of the last release. The version, as `git describe` names it
-(the last release tag, the number of commits since it and the commit), is at the top of
-`src/libopus.c`, in `flapus --version` and in the vendor string of Opus output.
+are from libopus `main`, usually ahead of the last release. The version, as
+`git describe` names it (the last release tag, the number of commits since it and the
+commit), is at the top of `src/libopus.c`, in `flapus --version` and in the vendor
+string of Opus output.
 
 Around the encoder, `src/enc_front.c` does what opusenc and libopusenc 0.3 do: reading,
 downmix, resampling, LPC extension of the end, Ogg pages. It follows the current
@@ -513,5 +486,4 @@ flac). The opusenc and opusdec to compare with are the ones that
   check failed. libFLAC decodes the same file correctly. On a 3179-file speech
   corpus that one file was the only one affected.
 - The builds for x86 (32- and 64-bit), ARM64, GCC, Clang and MSVC give the same Opus
-  packets, the same FLAC files and the same decoded files; the workflow checks this on
-  every push.
+  packets, the same FLAC files and the same decoded files.

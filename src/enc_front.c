@@ -613,6 +613,10 @@ static int fl_opus_start(fl_sink *s, const fl_format *f) {
          goto done;
       }
    }
+   if (!e->st) {
+      ret = err;
+      goto done;
+   }
    fl_msenc_setup(e->st, opt, IMAX(8, IMIN(24, f->container_bits)));
    e->frame_size_request = e->st->duration;
    e->frame_size = fl_frame_samples(e->frame_size_request);
