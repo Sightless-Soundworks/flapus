@@ -432,7 +432,8 @@ and writes its messages to a console as UTF-16, so names such as `æøå.flac` s
 
 **Opus output**
 
-- Every input can be encoded, including FLAC, at sample rates from 1000 Hz up. Unusual
+- Every input can be encoded, including FLAC, at sample rates from 100 Hz up, as with
+  opusenc. Unusual
   rates above about 200 kHz that would need a resampling table of more than 2^24 entries
   (64 MB) are refused.
 - FLAC ReplayGain tags become the OpusHead output gain and `R128_TRACK_GAIN`.

@@ -391,9 +391,13 @@ static void fl_ope_write_float(fl_ope *e, const float *pcm, int n) {
    } while (n > 0);
 }
 
+/* Output latency of the resampler (speex_resampler_get_output_latency), 0 without one. */
+static int fl_ope_resampler_drain(const fl_ope *e) {
+   return e->have_re ? (int)(((e->re.filt_len/2)*e->re.den_rate+(e->re.num_rate>>1))/e->re.num_rate) : 0;
+}
+
 static void fl_ope_drain(fl_ope *e) {
-   int pad_samples, resampler_drain = 0, C = e->channels;
-   if (e->have_re) resampler_drain = (int)(((e->re.filt_len/2)*e->re.den_rate+(e->re.num_rate>>1))/e->re.num_rate);
+   int pad_samples, resampler_drain = fl_ope_resampler_drain(e), C = e->channels;
    pad_samples = FL_MAX(OPE_LPC_PADDING, (int)e->global_granule_offset+e->frame_size+resampler_drain+1);
    if (e->buffer_start > OPE_LPC_INPUT) {
       memmove(&e->buffer[0], &e->buffer[C*(e->buffer_start-OPE_LPC_INPUT)], C*(e->buffer_end-e->buffer_start+OPE_LPC_INPUT)*sizeof(*e->buffer));
@@ -569,8 +573,8 @@ static int fl_opus_start(fl_sink *s, const fl_format *f) {
    unsigned char mapping[255];
    char r128[40];
    IC = C = f->channels;
-   /* below 1000 Hz the resampler drain would not fit in the buffer */
-   if (C < 1 || C > 255 || f->rate < 1000 || f->rate > FL_MAX_RATE) return FL_ERR_UNSUPPORTED;
+   /* opusenc takes 100 Hz and up */
+   if (C < 1 || C > 255 || f->rate < 100 || f->rate > FL_MAX_RATE) return FL_ERR_UNSUPPORTED;
    if (opt->bitrate > 0 && opt->quality >= 0) return FL_ERR_BAD_ARG;
    o->is_float = f->is_float;
    o->scale = f->is_float ? 1.0f : (float)ldexp(1.0, 1-f->bits);
@@ -597,7 +601,6 @@ static int fl_opus_start(fl_sink *s, const fl_format *f) {
    e->frame_size = 960;
    e->decision_delay = 96000;
    e->global_granule_offset = -1;
-   e->buffer = (float*)malloc(sizeof(float)*OPE_BUFFER_SAMPLES*C);
    e->streams = streams;
    e->packet = (unsigned char*)malloc((1277*6+2)*streams);
    e->st = fl_msenc_create(C, family, &err);
@@ -613,6 +616,15 @@ static int fl_opus_start(fl_sink *s, const fl_format *f) {
    fl_msenc_setup(e->st, opt, IMAX(8, IMIN(24, f->container_bits)));
    e->frame_size_request = e->st->duration;
    e->frame_size = fl_frame_samples(e->frame_size_request);
+   {
+      /* OPE_BUFFER_SAMPLES as in libopusenc, plus the room that the drain needs beyond it:
+         when it starts, at most OPE_LPC_INPUT+frame_size+decision_delay samples are left;
+         the padding is the lookahead (below 1024)+frame_size+resampler latency+1.
+         libopusenc asserts that this fits, which can fail at low rates (100 Hz with 60 ms
+         frames). */
+      int room = OPE_LPC_INPUT+2*e->frame_size+e->decision_delay+1024+fl_ope_resampler_drain(e)+1-OPE_BUFFER_SAMPLES;
+      e->buffer = (float*)malloc(sizeof(float)*(OPE_BUFFER_SAMPLES+FL_MAX(room, 0))*C);
+   }
    e->ogg.out = o->out;
    o->out = NULL;
    e->ogg.serialno = opt->serialno >= 0 ? (fl_i32)(fl_u32)opt->serialno : (fl_i32)fl_random32(e);
