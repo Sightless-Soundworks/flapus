@@ -1,24 +1,31 @@
-# Generates src/enc_libopus.c: the libopus float encoder as one block of plain C.
+# Generates src/libopus.c: the libopus float encoder and decoder as one block of plain C.
 #
-#   python tools/gen_opus_enc.py <libopus 1.6.1 source dir>
+#   python tools/gen_libopus.py [<libopus source dir>]
 #
-# The sources are taken as they are: conditionals resolved for a plain C float build (no
-# intrinsics, no run-time CPU detection, alloca for temporary arrays), comments removed,
-# headers placed in include order, every file-scope name prefixed with oe_ and made
-# static, the math functions replaced with the portable ones of src/math.c, and whatever
-# the multistream encoder does not reach left out. The result computes exactly what
-# libopus built the same way computes, on every platform. Needs tools/unifdef.py.
-import os, re, sys
+# The source dir defaults to the submodule third_party/opus. The sources are taken as
+# they are: conditionals resolved for a plain C float build (no intrinsics, no run-time
+# CPU detection, alloca for temporary arrays), comments removed, headers placed in include
+# order, every file-scope name prefixed with lo_ and made static, the math functions
+# replaced with the portable ones of src/math.c, and whatever the entry points below do
+# not reach left out. What only the encoder reaches is wrapped in FLAPUS_HAVE_ENCODER.
+# The result computes exactly what libopus built the same way computes, on every
+# platform. Needs tools/unifdef.py.
+import os, re, subprocess, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import unifdef
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-OUT = os.path.join(ROOT, 'src', 'enc_libopus.c')
-PREFIX = 'oe_'
+OUT = os.path.join(ROOT, 'src', 'libopus.c')
+PREFIX = 'lo_'
 DIRS = ['celt', 'silk', 'silk/float', 'src', 'include']
 # entry points used by src/enc_front.c
-ROOTS = ['opus_multistream_surround_encoder_get_size', 'opus_multistream_surround_encoder_init',
-         'opus_multistream_encoder_ctl', 'opus_multistream_encode_float']
+ENC_ROOTS = ['opus_multistream_surround_encoder_get_size', 'opus_multistream_surround_encoder_init',
+             'opus_multistream_encoder_ctl', 'opus_multistream_encode_float']
+# entry points used by src/opus_dec.c, src/file_dec.c and src/convert.c
+DEC_ROOTS = ['opus_decoder_get_size', 'opus_decoder_init', 'opus_decoder_ctl', 'opus_decode_float',
+             'opus_multistream_decoder_get_size', 'opus_multistream_decoder_init',
+             'opus_multistream_decoder_ctl', 'opus_multistream_decode_float',
+             'opus_packet_get_nb_frames', 'opus_packet_get_samples_per_frame', 'opus_pcm_soft_clip']
 MATH = {'log': 'fl_log', 'log10': 'fl_log10', 'exp': 'fl_exp', 'pow': 'fl_pow', 'sin': 'fl_sin',
         'cos': 'fl_cos', 'acos': 'fl_acos'}
 # names from C and the C library that stay as they are
@@ -35,7 +42,7 @@ SRC = None
 
 
 def resolve_conditionals():
-    unifdef.DEF = set('OPUS_BUILD USE_ALLOCA HAVE_LRINT HAVE_LRINTF'.split())
+    unifdef.DEF = set('OPUS_BUILD USE_ALLOCA HAVE_LRINT HAVE_LRINTF PACKAGE_VERSION'.split())
     unifdef.UNDEF -= unifdef.DEF
     unifdef.UNDEF |= set('''__cplusplus VAR_ARRAYS NONTHREADSAFE_PSEUDOSTACK HAVE_CONFIG_H OPUS_HAVE_RTCD CPU_INFO_BY_C
 ENABLE_HARDENING OPUS_X86_MAY_HAVE_SSE OPUS_X86_MAY_HAVE_SSE2 OPUS_X86_MAY_HAVE_SSE4_1 OPUS_X86_MAY_HAVE_AVX2
@@ -236,7 +243,7 @@ def declared_names(st, kind):
 
 def main():
     global SRC
-    src = SRC = sys.argv[1]
+    src = SRC = sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, 'third_party', 'opus')
     resolve_conditionals()
     t = ''.join(open(os.path.join(src, f)).read()+'\n' for f in ('celt_sources.mk', 'silk_sources.mk', 'opus_sources.mk'))
     groups = dict(re.findall(r'^(\w+)\s*=\s*(.*)$', t.replace('\\\n', ' '), re.M))
@@ -378,12 +385,18 @@ def main():
                 for n in declared_names(st, kind):
                     defined_by.setdefault(n, set()).add((f, idx))
                     uses.setdefault(n, set()).update(ids)
-    reach, todo = set(), list(ROOTS)
-    while todo:
-        n = todo.pop()
-        if n not in reach:
-            reach.add(n)
-            todo += list(uses.get(n, ()))
+    def reached(roots):
+        res, todo = set(), list(roots)
+        while todo:
+            n = todo.pop()
+            if n not in res:
+                res.add(n)
+                todo += list(uses.get(n, ()))
+        return res
+    reach_dec = reached(DEC_ROOTS)
+    reach = reach_dec | reached(ENC_ROOTS)
+    def enc_only(names):
+        return bool(names) and all(n in reach and n not in reach_dec for n in names)
     keep = set()
     for n in reach:
         keep |= defined_by.get(n, set())
@@ -430,10 +443,21 @@ def main():
         order_c.append(f)
     for f in cs:
         place(f, [])
-    out, done = [], set()
+    # what only the encoder needs goes between #ifdef FLAPUS_HAVE_ENCODER and #endif; a
+    # block never spans a conditional of the sources
+    out, done, state = [], set(), [False]
+    def put(text, enc=False):
+        if text.strip() and enc != state[0]:
+            out.append('\n#ifdef FLAPUS_HAVE_ENCODER\n' if enc else '\n#endif\n')
+            state[0] = enc
+        out.append(text)
+    def pp_enc(st0):
+        m = re.match(r'#\s*(\w+)\s*([A-Za-z_]\w*)?', pp_text(st0[0][1]))
+        return bool(m) and m.group(1) in ('define', 'undef') and enc_only([m.group(2)])
     def expand(f):
+        local_defs = []
         if f.endswith('.c'):
-            out.append('\n/* %s */\n' % f)
+            put('\n/* %s */\n' % f)
         for idx, (st0, kind) in enumerate(stmts[f]):
             if kind == 'pp' and st0[0][1] and st0[0][1][0][0] == 'inc':
                 h = st0[0][1][0][1]
@@ -442,28 +466,43 @@ def main():
                     expand(h)
                 continue
             st = rename(f, st0)
-            if kind in ('pp', None):
-                out.append(emit(st))
+            if kind == 'pp':
+                put(emit(st), pp_enc(st0))
+            elif kind is None:
+                put(emit(st))
             elif kind == 'decl' and is_type_decl(st):
-                out.append(emit(st))
+                put(emit(st), enc_only(declared_names(st0, kind)))
             elif kind == 'decl' and is_function_decl(st):
-                if any(n in reach and n in defined_by for n in declared_names(st0, kind)):
-                    out.append('\n'+emit(make_static(st)))
+                names = declared_names(st0, kind)
+                if any(n in reach and n in defined_by for n in names):
+                    s0 = sig_tokens(st0)
+                    put('\n'+emit(make_static(st)), enc_only([s0[s0.index('(')-1]]))
             elif kind == 'decl' and 'extern' in sig_tokens(st):
                 continue
             elif (f, idx) in keep:
-                out.append('\n'+emit(make_static(st)))
+                put('\n'+emit(make_static(st)), enc_only(declared_names(st0, kind)))
+            if f.endswith('.c'):
+                local_defs += re.findall(r'^\s*#\s*define\s+([A-Za-z_]\w*)', emit(st), re.M)
+        # a macro of a .c file ends with it, as it would in a build of separate files
+        put(''.join('#undef %s\n' % n for n in dict.fromkeys(local_defs)))
     for f in order_c:
         expand(f)
+    if state[0]:
+        out.append('\n#endif\n')
     text = ''.join(out)
     text = re.sub(r'\b(log|log10|exp|pow|sin|cos|acos)(\s*\()', lambda m: MATH[m.group(1)]+m.group(2), text)
     text = re.sub(r'[ \t]+\n', '\n', text)
     text = re.sub(r'\n{3,}', '\n\n', text)
-    text = re.sub(r'(?<![\w.])alloca\(', 'oe_alloca(', text)
+    text = re.sub(r'(?<![\w.])alloca\(', 'lo_alloca(', text)
     text = drop_unused_macros(text)
-    hdr = ('/* Opus encoder: libopus 1.6.1, float, generated by tools/gen_opus_enc.py. Do not edit. */\n'
-           '#if defined(__GNUC__)\n#define oe_alloca __builtin_alloca\n#elif !defined(_WIN32)\n'
-           '#include <alloca.h>\n#define oe_alloca alloca\n#endif\n'
+    text = re.sub(r'\n#ifdef FLAPUS_HAVE_ENCODER\n\s*#endif\n', '\n', text)
+    text = re.sub(r'\n{3,}', '\n\n', text)
+    ver, commit = version(src)
+    hdr = ('/* Opus encoder and decoder: libopus %s (float), generated by\n'
+           '   tools/gen_libopus.py from commit %s. Do not edit. */\n'
+           '#define lo_PACKAGE_VERSION "%s"\n' % (ver, commit, ver) +
+           '#if defined(__GNUC__)\n#define lo_alloca __builtin_alloca\n#elif !defined(_WIN32)\n'
+           '#include <alloca.h>\n#define lo_alloca alloca\n#endif\n'
            '/* GCC finds variables in libopus that look uninitialized but are not */\n'
            '#if defined(__GNUC__) && !defined(__clang__)\n#pragma GCC diagnostic push\n'
            '#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"\n#endif\n')
@@ -472,10 +511,20 @@ def main():
     print('wrote', OUT, text.count('\n'), 'lines,', len(keep), 'definitions')
 
 
+def version(src):
+    """The version as libopus builds name it from git (the last release tag, the number of
+    commits since it and the commit), and the commit."""
+    try:
+        git = lambda *a: subprocess.run(['git', '-C', src]+list(a), capture_output=True, text=True, check=True).stdout.strip()
+        return git('describe', '--tags', '--match', 'v*')[1:], git('rev-parse', 'HEAD')
+    except (OSError, subprocess.CalledProcessError):
+        raise SystemExit('%s is not a git checkout of libopus' % src)
+
+
 def drop_unused_macros(text):
     """Removes the #define and #undef lines of macros that nothing mentions: neither this
-    file nor the other sources in src/ (enc_front.c uses the ctl macros). Repeated, as a
-    removed macro may have been the only user of another."""
+    file nor the other sources in src/ (enc_front.c and opus_dec.c use the ctl macros).
+    Repeated, as a removed macro may have been the only user of another."""
     other = set()
     for f in os.listdir(os.path.join(ROOT, 'src')):
         if f.endswith(('.c', '.h')) and f != os.path.basename(OUT):
@@ -515,7 +564,7 @@ def make_static(st):
     s = list(st)
     while s and s[0][0] in ('ws', 'nl'):
         s.pop(0)
-    s = [t for t in s if not (t[0] == 'id' and t[1] in ('extern', 'oe_OPUS_EXPORT', 'oe_OPUS_CUSTOM_EXPORT', 'oe_OPUS_CUSTOM_EXPORT_STATIC', 'oe_OPUS_CUSTOM_NOSTATIC'))]
+    s = [t for t in s if not (t[0] == 'id' and t[1] in ('extern', 'lo_OPUS_EXPORT', 'lo_OPUS_CUSTOM_EXPORT', 'lo_OPUS_CUSTOM_EXPORT_STATIC', 'lo_OPUS_CUSTOM_NOSTATIC'))]
     if 'static' not in sig_tokens(s)[:4]:
         s = [('id', 'static'), ('ws', ' ')]+s
     return s

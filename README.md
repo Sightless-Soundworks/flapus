@@ -7,7 +7,7 @@ decoding.
 
 | Format | Encoder | Decoder |
 |--------|---------|---------|
-| Ogg Opus | libopus 1.6.1 itself, built in, for the **best possible encoding** | based on libopus 1.6.1 and opusfile 0.12, made for the **best possible decoding** |
+| Ogg Opus | libopus itself (current git), built in, for the **best possible encoding** | libopus itself (current git) with opusfile and opusdec handling, made for the **best possible decoding** |
 | FLAC | own encoder built for the **smallest files** (0.8-1.0 % below `flac -8` within the FLAC subset, 1.5-2.3 % with `--lax` at level 8) | complete RFC 9639 decoder, byte-identical WAV output to `flac -d` |
 
 Any input converts to any output: WAV, FLAC, Ogg FLAC (input only) and Ogg Opus. That
@@ -21,9 +21,10 @@ Please Note: this tool has been created with the help of AI, so not everything m
 flapus.h           the single-file library (generated from src/ and LICENSE)
 flapus_cli.c       command line tool
 src/               library sources (see NOTES.md for the file map)
-tools/             amalgamate.py, comparison scripts, generators for the tables and the Opus encoder
+tools/             amalgamate.py, comparison scripts, the libopus generator
 test/              regression scripts and test signals
-NOTES.md           implementation notes (Opus encoder generation, FLAC encoder design)
+third_party/opus   libopus (git submodule), the source of src/libopus.c
+NOTES.md           implementation notes (libopus generation and updates, FLAC encoder design)
 LICENSE            BSD license and upstream copyright notices
 ```
 
@@ -42,14 +43,20 @@ cl /O2 flapus_cli.c                              # MSVC
 - The output is the same on every platform: same input and options, same bytes, from
   Windows on x86 to macOS on Apple Silicon. On 32-bit x86 that needs SSE2 arithmetic
   (`-msse2 -mfpmath=sse`, the default of w64devkit); with other float arithmetic the
-  files are just as good, but not byte for byte the same. This holds for Opus and FLAC
-  output; decoded WAV can differ in the last bit between C libraries (see Platforms).
+  files are just as good, but not byte for byte the same. This holds for every output:
+  Opus, FLAC and decoded WAV.
 - On Windows, threads use the Win32 API; `-pthread` is only needed elsewhere.
 - After changing anything in `src/` or `LICENSE`, regenerate the header first:
 
 ```bash
 python tools/amalgamate.py
 ```
+
+- Building needs nothing outside the repository and no submodule: the libopus code is
+  already in `src/libopus.c` and so in `flapus.h`, and is compiled into flapus like the
+  rest. The submodule `third_party/opus` (`git submodule update --init`) is only the
+  source that `tools/gen_libopus.py` reads to write `src/libopus.c` again, for example
+  for a newer libopus (see NOTES.md).
 
 ## Official builds
 
@@ -64,12 +71,13 @@ tool on every push:
 
 - **Compatibility:** the Windows exes import only `KERNEL32.dll` and `msvcrt.dll`. The
   x86 build needs a CPU with SSE2. The Linux files run on any distribution.
-- **Checks:** the workflow verifies that `flapus.h` matches `src/`, checks the imports
+- **Checks:** the workflow verifies that `flapus.h` matches `src/` and `src/libopus.c`
+  matches the libopus submodule, checks the imports
   and the subsystem version of the Windows exes, and runs the tests on every system. An
   extra MSVC build is tested the same way, but not published.
 - **Same output everywhere:** every build, MSVC included, encodes deterministic test
-  signals (`tools/testsignal.py`) to Opus and FLAC, and the workflow fails unless all
-  of them wrote exactly the same files.
+  signals (`tools/testsignal.py`) to Opus and FLAC, decodes some of the Opus files
+  again, and the workflow fails unless all of them wrote exactly the same files.
 - **Release:** a push to `main` with a new version publishes all six files and
   `flapus.h` as the release `V<version>` (for example `V1.2`), with the commits since
   the previous release as release notes. A push that keeps the version publishes
@@ -85,8 +93,8 @@ gcc -O2 -ffp-contract=off -msse2 -mfpmath=sse \
 ```
 
 For x64, leave out `-msse2 -mfpmath=sse`. `flapus --version` shows the version, whether
-the Opus encoder is built in, the target and the compiler. The version is also
-`FLAPUS_VERSION` in `flapus.h`.
+the Opus encoder is built in (with the libopus version), the target and the compiler.
+The version is also `FLAPUS_VERSION` in `flapus.h`.
 
 To release a new version, change `FLAPUS_VERSION_MAJOR`, `FLAPUS_VERSION_MINOR` or
 `FLAPUS_VERSION_PATCH` in `src/api.h` (1, 1, 0 is version 1.1), run
@@ -150,8 +158,8 @@ as with stdin). Decoding shows only the percentage and ends with `done`.
   error, as `flac` does.
 - `-s` or `--silent` turns the progress display off.
 - `-h` or `--help` shows the options.
-- `-v` or `--version` shows the version, whether the Opus encoder is built in, and
-  the target and compiler.
+- `-v` or `--version` shows the version, whether the Opus encoder is built in (with the
+  libopus version), and the target and compiler.
 - `--delete-input-file` deletes the input file after a successful conversion. It is
   off by default, and nothing is deleted when an error occurs. It cannot be combined
   with stdin input, or with an output that is the input file itself.
@@ -220,28 +228,37 @@ default random).
 With a fixed `--serial N`, the output depends only on the input and the options: same
 input, same bytes, on every platform.
 
-**The encoder is libopus 1.6.1.** `src/enc_libopus.c` is generated from the libopus
-sources by `tools/gen_opus_enc.py`: the float encoder as it is, with only the plain C
-code paths (no SIMD intrinsics, no run-time CPU detection), every name prefixed and
-static, and what the multistream encoder does not use left out. Around it,
-`src/enc_front.c` does what opusenc and libopusenc 0.3 do: reading, downmix,
-resampling, LPC extension of the end, Ogg pages. It follows the current opus-tools
-(git, November 2026): the last release, 0.2, dates from 2018, and opusenc has changed
-since (frame sizes up to 120 ms, up to 750 kbit/s per channel, more than 8 channels
-downmixed to mono only, ReplayGain reference loudness in LUFS).
+**The encoder and the decoder are libopus.** `src/libopus.c` is generated from the
+libopus sources by `tools/gen_libopus.py`: the float encoder and decoder as they are,
+with only the plain C code paths (no SIMD intrinsics, no run-time CPU detection), every
+name prefixed and static, and what flapus does not use left out. Encoder and decoder
+share one copy of the common code; `FLAPUS_NO_ENCODER` leaves out the rest. The sources
+are the submodule `third_party/opus`, which is kept at the newest commit of libopus
+`main`, usually ahead of the last release. The version, as `git describe` names it
+(the last release tag, the number of commits since it and the commit), is at the top of
+`src/libopus.c`, in `flapus --version` and in the vendor string of Opus output.
+
+Around the encoder, `src/enc_front.c` does what opusenc and libopusenc 0.3 do: reading,
+downmix, resampling, LPC extension of the end, Ogg pages. It follows the current
+opus-tools (git, November 2026): the last release, 0.2, dates from 2018, and opusenc has
+changed since (frame sizes up to 120 ms, up to 750 kbit/s per channel, more than 8
+channels downmixed to mono only, ReplayGain reference loudness in LUFS). Around the
+decoder, `src/file_dec.c` does what opusfile and opusdec do: Ogg pages and links,
+pre-skip and end trimming, output gain, resampling to the original rate, soft clipping
+and dither.
 
 - libm's `log`, `log10`, `exp`, `pow`, `sin`, `cos` and `acos` are not exactly
   specified, so their last bit differs between C libraries. flapus uses its own from
   fdlibm (`src/math.c`, at most 1 ulp, log10 2), which are plain double arithmetic and
   give the same results everywhere. `sqrt`, `floor`, `fabs` and `lrint` are exact in
   every C library.
-- The output is byte-identical to opusenc built the same way (plain C, no fused
-  multiply-add, the same `src/math.c` functions); `tools/build_ref_opusenc.sh` builds
-  that opusenc from the opus, libopusenc, opus-tools and libogg sources. An opusenc
-  built with SIMD (or with another libm) writes slightly different packets of the same
-  quality, because its sums are added in another order. With only the plain C code
-  paths, the encoder is about as fast as such an opusenc, and somewhat slower than one
-  with SIMD.
+- The output is byte-identical to opusenc and opusdec built the same way (plain C, no
+  fused multiply-add, the same `src/math.c` functions); `tools/build_ref_opus_tools.sh`
+  builds them from the opus, libopusenc, opusfile, opus-tools and libogg sources. An
+  opusenc or opusdec built with SIMD (or with another libm) writes slightly different
+  packets or samples of the same quality, because its sums are added in another order.
+  With only the plain C code paths, encoder and decoder are about as fast as such tools,
+  and the encoder is somewhat slower than one with SIMD.
 
 ### FLAC compression
 
@@ -370,13 +387,12 @@ and writes its messages to a console as UTF-16, so names such as `æøå.flac` s
   32-bit), and AVX2 as well when the CPU has it (checked at run time, so the program
   still runs on older CPUs; define `FLAPUS_NO_AVX2` to leave it out). The output is the
   same either way.
-- **Opus encoder**: portable C99 as well (libopus 1.6.1, see above), on every compiler
-  and CPU. Define `FLAPUS_NO_ENCODER` to leave it out; `FLAPUS_HAVE_ENCODER` tells
-  whether it is there.
-- **Same bytes everywhere**: the Opus and FLAC encoders use the math functions of
-  `src/math.c` instead of libm, so their files do not depend on the platform. The
-  decoders follow opusdec and use libm's `sin`, `cos` and `exp2` for their tables, so
-  decoded audio can differ in the last bit between C libraries.
+- **Opus encoder**: portable C99 as well (libopus, see above), on every compiler and
+  CPU. Define `FLAPUS_NO_ENCODER` to leave it out; `FLAPUS_HAVE_ENCODER` tells whether
+  it is there.
+- **Same bytes everywhere**: the Opus encoder and decoder and the resamplers use the
+  math functions of `src/math.c` instead of libm, so neither encoded nor decoded files
+  depend on the platform.
 
 ## Supported formats
 
@@ -442,16 +458,17 @@ and writes its messages to a console as UTF-16, so names such as `æøå.flac` s
 ## Verification
 
 The checks in `test/` compare flapus with the established tools (opusenc, opusdec,
-flac). The opusenc to compare with is the one `tools/build_ref_opusenc.sh` builds (see
-the Opus output options); pass it in the `OPUSENC` variable. The scripts run
+flac). The opusenc and opusdec to compare with are the ones that
+`tools/build_ref_opus_tools.sh` builds (see the Opus output options); pass them in the
+`OPUSENC` and `OPUSDEC` variables. The scripts run
 `../flapus` (`FLAPUS` names another binary, such as `../flapus-windows-x64.exe`) and
 `python3` or `python` (`PYTHON` names another interpreter).
 
-- The Opus test signals are not part of the repository. `grid.sh`, `make_ext.py` and
-  `run_flac_opus.sh` need 20-second WAV clips in `test/`: `st44.wav` (16-bit stereo,
-  44.1 kHz), `st48.wav` (48 kHz), and `mono44.wav`, `mono16.wav`, `mono8.wav` (mono at
-  44.1, 16 and 8 kHz). Run `python make_ext.py` in `test/` first to build `ext/`.
-  `run_flac.sh` generates its own inputs.
+- The Opus test signals are not part of the repository. `grid.sh`, `run_dec.sh`,
+  `make_ext.py` and `run_flac_opus.sh` need 20-second WAV clips in `test/`: `st44.wav`
+  (16-bit stereo, 44.1 kHz), `st48.wav` (48 kHz), and `mono44.wav`, `mono16.wav`,
+  `mono8.wav` (mono at 44.1, 16 and 8 kHz). Run `python make_ext.py` in `test/` first to
+  build `ext/`. `run_flac.sh` generates its own inputs.
 - `grid.sh` (uses `run_cmp.sh`): 116 Opus encoder cases, compared with opusenc; all
   give byte-identical audio packets.
   - Covers bitrates 6-600 kbit/s, frame sizes 2.5-120 ms, VBR/CVBR/CBR, complexity,
@@ -474,8 +491,9 @@ the Opus output options); pass it in the `OPUSENC` variable. The scripts run
   different flac settings (`-0` to `-8ep`, `--lax -l 32 -b 16384`, block size 16 to
   65535) and on the 64 files in `subset/` of the IETF FLAC test files. FFmpeg decodes
   flapus FLAC files exactly as well.
-- `run_dec.sh` decodes the Opus test files (`mand*.opus`) and compares with opusdec's
-  WAV files (`mand*.wav`), which must be in the folder above the project.
+- `run_dec.sh`: 13 Opus files (SILK, hybrid and CELT, 6-256 kbit/s, 2.5-120 ms, in-band
+  FEC, 8-96 kHz, 5.1 and 7.1), each decoded with opusdec and with flapus to 16 bits with
+  and without dither, to float, at 48 kHz and at 22.05 kHz; all 65 give identical samples.
 - `test/api`: a two-file program using only the public API. It also checks that reading
   in pieces, after seeks, from memory and through callbacks gives the same samples as
   `fl_read_audio()`, that `fl_writer` and `fl_convert_io()` give the same files as the
@@ -494,4 +512,5 @@ the Opus output options); pass it in the `OPUSENC` variable. The scripts run
   check failed. libFLAC decodes the same file correctly. On a 3179-file speech
   corpus that one file was the only one affected.
 - The builds for x86 (32- and 64-bit), ARM64, GCC, Clang and MSVC give the same Opus
-  packets and the same FLAC files; the workflow checks this on every push.
+  packets, the same FLAC files and the same decoded files; the workflow checks this on
+  every push.

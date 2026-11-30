@@ -1,7 +1,7 @@
 # Minimal unifdef: resolve #if blocks whose condition depends only on known symbols.
-import sys, re, os
-DEF = set("""OPUS_BUILD HAVE_LRINTF HAVE_LRINT VAR_ARRAYS OPUS_HAVE_RTCD OPUS_X86_MAY_HAVE_SSE OPUS_X86_MAY_HAVE_SSE2
-OPUS_X86_MAY_HAVE_SSE4_1 OPUS_X86_MAY_HAVE_AVX2 CPU_INFO_BY_C ENABLE_HARDENING""".split())
+# UNDEF holds libopus build options that stay off; tools/gen_libopus.py sets DEF and VAL.
+import re
+DEF = set()
 UNDEF = set("""FIXED_POINT ENABLE_QEXT ENABLE_DEEP_PLC ENABLE_DRED ENABLE_OSCE ENABLE_OSCE_BWE ENABLE_OSCE_TRAINING_DATA
 CUSTOM_MODES ENABLE_OPUS_CUSTOM_API FUZZING ENABLE_ASSERTIONS OPUS_ARM_ASM OPUS_ARM_MAY_HAVE_NEON_INTR OPUS_ARM_PRESUME_NEON_INTR
 OPUS_ARM_MAY_HAVE_NEON OPUS_ARM_MAY_HAVE_MEDIA OPUS_ARM_MAY_HAVE_EDSP OPUS_ARM_PRESUME_AARCH64_NEON_INTR OPUS_ARM_MAY_HAVE_DOTPROD
@@ -122,19 +122,3 @@ def process(lines):
             s = stack.pop()
             if not s['known'] and active(): out.append(ln)
     return out
-if __name__ == '__main__':
-    # the decoder's x86-64 view, for tools/gen_tables.py
-    DEF |= {'OPUS_X86_PRESUME_SSE', 'OPUS_X86_PRESUME_SSE2', '__SSE__', '__SSE2__'}
-    src, dst = sys.argv[1], sys.argv[2]
-    for root, _, files in os.walk(src):
-        if any(p in root for p in ('dnn', 'tests', '.git', 'training', 'arm', 'mips', 'doc', 'cmake', 'meson', 'fixed')): continue
-        for f in files:
-            if not f.endswith(('.c', '.h')): continue
-            p = os.path.join(root, f); rel = os.path.relpath(p, src)
-            lines = open(p, encoding='latin-1').read().split('\n')
-            try: res = process(lines)
-            except Exception as ex: print("skip", rel, ex); continue
-            txt = '\n'.join(res)
-            txt = re.sub(r'\n{3,}', '\n\n', txt)
-            os.makedirs(os.path.join(dst, os.path.dirname(rel)), exist_ok=True)
-            open(os.path.join(dst, rel), 'w', encoding='latin-1').write(txt)

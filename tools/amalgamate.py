@@ -2,9 +2,8 @@
 import os, re, sys
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 src = os.path.join(root, 'src')
-base = ['common.c', 'math.c', 'tables_celt.c', 'celt_common.c', 'celt_dsp.c', 'celt_dec.c', 'silk_common.c',
-        'silk_dec.c', 'opus_dec.c', 'io.c', 'file_dec.c', 'flac_dec.c', 'flac_enc.c']
-enc = ['enc_libopus.c', 'enc_front.c']
+base = ['common.c', 'math.c', 'libopus.c', 'opus_dec.c', 'io.c', 'file_dec.c', 'flac_dec.c', 'flac_enc.c']
+enc = ['enc_front.c']
 tail = ['convert.c']
 def load(name):
     txt = open(os.path.join(src, name), encoding='utf-8').read()

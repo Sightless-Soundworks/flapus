@@ -22,6 +22,7 @@ static double fl_make(fl_u32 hi, fl_u32 lo) {
 static double fl_with_hi(double x, fl_u32 hi) { return fl_make(hi, fl_lo(x)); }
 #ifdef FLAPUS_HAVE_ENCODER
 static double fl_with_lo(double x, fl_u32 lo) { return fl_make(fl_hi(x), lo); }
+#endif
 
 /* x*2^n, exact for normal results */
 static double fl_scalbn(double x, int n) {
@@ -35,7 +36,6 @@ static double fl_scalbn(double x, int n) {
    }
    return x*fl_make((fl_u32)(n+1023)<<20, 0);
 }
-#endif
 
 static const double fl_ln2_hi = 6.93147180369123816490e-01, fl_ln2_lo = 1.90821492927058770002e-10,
    fl_two54 = 1.80143985094819840000e+16,
@@ -118,7 +118,6 @@ static double fl_log10(double x) {
 }
 #endif
 
-#ifdef FLAPUS_HAVE_ENCODER
 /* fdlibm e_exp.c */
 static double fl_exp(double x) {
    static const double halF[2] = {0.5, -0.5}, o_threshold = 7.09782712893383973096e+02,
@@ -160,7 +159,6 @@ static double fl_exp(double x) {
    y = 1.0-((lo-(x*c)/(2.0-c))-hi);
    return fl_scalbn(y, k);
 }
-#endif
 
 #ifdef FLAPUS_HAVE_ENCODER
 /* fdlibm e_pow.c */
@@ -482,7 +480,6 @@ static int fl_rem_pio2(double x, double *y) {
    return n;
 }
 
-#ifdef FLAPUS_HAVE_ENCODER
 static double fl_sin(double x) {
    double y[2];
    fl_i32 ix = (fl_i32)(fl_hi(x)&0x7fffffff);
@@ -496,7 +493,6 @@ static double fl_sin(double x) {
    default: return -fl_cos_k(y[0], y[1]);
    }
 }
-#endif
 
 static double fl_cos(double x) {
    double y[2];

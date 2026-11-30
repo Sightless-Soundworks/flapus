@@ -280,7 +280,7 @@ static int fl_format_put(fl_sink *s, const fl_i32 *pcm, int n) {
       for (i = 0; i < N; i++) p->f[i] = (float)pcm[i]*scale;
    }
    if (p->as_float) return p->inner->write(p->inner, (const fl_i32*)p->f, n);
-   fl_pcm_soft_clip(p->f, n, C, p->clipmem);
+   lo_opus_pcm_soft_clip(p->f, n, C, p->clipmem);
    if (p->bits > 16) {
       double scale = p->bits == 32 ? 2147483648.0 : 8388608.0;
       for (i = 0; i < N; i++) p->v[i] = (fl_i32)lrint(FL_MAX(-scale, FL_MIN(p->f[i]*scale, scale-1)));

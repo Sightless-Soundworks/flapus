@@ -223,14 +223,8 @@ static int fl_parse_opus_head(const unsigned char *d, int len, fl_opus_head *h) 
 
 /* Duration of an Opus packet in 48 kHz samples, or <=0 if invalid. */
 static int fl_packet_duration(const unsigned char *data, int len) {
-   int count;
-   if (len < 1) return -1;
-   switch (data[0]&3) {
-   case 0: count = 1; break;
-   case 3: if (len < 2) return -1; count = data[1]&0x3F; break;
-   default: count = 2;
-   }
-   return count*fl_packet_get_samples_per_frame(data, 48000);
+   int count = lo_opus_packet_get_nb_frames(data, len);
+   return count < 0 ? -1 : count*lo_opus_packet_get_samples_per_frame(data, 48000);
 }
 
 /* ---- Speex resampler (quality 5, float, direct sinc table, SSE summation order) ---- */
@@ -263,11 +257,11 @@ static double fl_rs_compute_func(float x, const double *table, int oversample) {
    interp[1] = 1.f-interp[3]-interp[2]-interp[0];
    return interp[0]*table[ind]+interp[1]*table[ind+1]+interp[2]*table[ind+2]+interp[3]*table[ind+3];
 }
-static float fl_rs_sinc(float cutoff, float x, int N, double (*sin_fn)(double)) {
+static float fl_rs_sinc(float cutoff, float x, int N) {
    float xx = x*cutoff;
    if (fabs(x) < 1e-6) return cutoff;
    else if (fabs(x) > .5*N) return 0;
-   return cutoff*sin_fn(3.14159265358979323846*xx)/(3.14159265358979323846*xx)*fl_rs_compute_func(fabs(2.*x/N), fl_kaiser10_table, 32);
+   return cutoff*fl_sin(3.14159265358979323846*xx)/(3.14159265358979323846*xx)*fl_rs_compute_func(fabs(2.*x/N), fl_kaiser10_table, 32);
 }
 static fl_u32 fl_gcd(fl_u32 a, fl_u32 b) {
    while (b != 0) {
@@ -303,8 +297,8 @@ static int fl_resampler_alloc(fl_resampler *r, int channels, fl_u32 in_rate, fl_
    for (j = 0; j < channels; j++) r->last_sample[j] = r->filt_len/2;
    return FL_OK;
 }
-/* speex_resampler_init(channels, in, out, 5) followed by skip_zeros(), with sin_fn as sin(). */
-static int fl_resampler_init_sin(fl_resampler *r, int channels, fl_u32 in_rate, fl_u32 out_rate, double (*sin_fn)(double)) {
+/* speex_resampler_init(channels, in, out, 5) followed by skip_zeros(), with fl_sin() as sin(). */
+static int fl_resampler_init(fl_resampler *r, int channels, fl_u32 in_rate, fl_u32 out_rate) {
    fl_u32 i;
    float cutoff;
    int j, ret;
@@ -313,11 +307,8 @@ static int fl_resampler_init_sin(fl_resampler *r, int channels, fl_u32 in_rate, 
    else cutoff = 0.940f;
    for (i = 0; i < r->den_rate; i++)
       for (j = 0; j < (int)r->filt_len; j++)
-         r->sinc_table[i*r->filt_len+j] = fl_rs_sinc(cutoff, ((j-(fl_i32)r->filt_len/2+1)-((float)i)/r->den_rate), r->filt_len, sin_fn);
+         r->sinc_table[i*r->filt_len+j] = fl_rs_sinc(cutoff, ((j-(fl_i32)r->filt_len/2+1)-((float)i)/r->den_rate), r->filt_len);
    return FL_OK;
-}
-static int fl_resampler_init(fl_resampler *r, int channels, fl_u32 in_rate, fl_u32 out_rate) {
-   return fl_resampler_init_sin(r, channels, in_rate, out_rate, sin);
 }
 static void fl_resampler_free(fl_resampler *r) {
    free(r->sinc_table);
@@ -435,7 +426,7 @@ static int fl_emit_chunk(fl_sink *sink, float *pcm, int n, int C, float *clipmem
    short *out;
    fl_i32 *v;
    int i, ret;
-   if (n > 0 && bits) fl_pcm_soft_clip(pcm, n, C, clipmem);
+   if (n > 0 && bits) lo_opus_pcm_soft_clip(pcm, n, C, clipmem);
    out = (short*)malloc(sizeof(short)*(n > 0 ? n*C : 1));
    v = (fl_i32*)malloc(sizeof(fl_i32)*(n > 0 ? n*C : 1));
    if (!out || !v) {

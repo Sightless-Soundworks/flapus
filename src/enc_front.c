@@ -132,7 +132,7 @@ static void fl_oggp_compact(fl_oggp *o) {
 
 /* ---- libopus multistream encoder, set up like opusenc ---- */
 typedef struct {
-   oe_OpusMSEncoder *ms;
+   lo_OpusMSEncoder *ms;
    int duration;  /* OPUS_SET_EXPERT_FRAME_DURATION value */
 } fl_msenc;
 
@@ -174,49 +174,49 @@ static fl_msenc *fl_msenc_create(int channels, int family, int *err) {
    *err = FL_ERR_ALLOC;
    st = (fl_msenc*)calloc(1, sizeof(*st));
    if (!st) return NULL;
-   st->ms = (oe_OpusMSEncoder*)malloc(oe_opus_multistream_surround_encoder_get_size(channels, family));
-   if (!st->ms || oe_opus_multistream_surround_encoder_init(st->ms, 48000, channels, family, &streams, &coupled,
-         mapping, oe_OPUS_APPLICATION_AUDIO) != oe_OPUS_OK) {
+   st->ms = (lo_OpusMSEncoder*)malloc(lo_opus_multistream_surround_encoder_get_size(channels, family));
+   if (!st->ms || lo_opus_multistream_surround_encoder_init(st->ms, 48000, channels, family, &streams, &coupled,
+         mapping, lo_OPUS_APPLICATION_AUDIO) != lo_OPUS_OK) {
       fl_msenc_destroy(st);
       return NULL;
    }
-   st->duration = oe_OPUS_FRAMESIZE_20_MS;
+   st->duration = lo_OPUS_FRAMESIZE_20_MS;
    *err = FL_OK;
    return st;
 }
 
 static int fl_msenc_lookahead(fl_msenc *st) {
-   oe_opus_int32 v = 0;
-   oe_opus_multistream_encoder_ctl(st->ms, oe_OPUS_GET_LOOKAHEAD_REQUEST, &v);
+   lo_opus_int32 v = 0;
+   lo_opus_multistream_encoder_ctl(st->ms, lo_OPUS_GET_LOOKAHEAD_REQUEST, &v);
    return v;
 }
 
 static void fl_msenc_set_duration(fl_msenc *st, int request) {
    st->duration = request;
-   oe_opus_multistream_encoder_ctl(st->ms, oe_OPUS_SET_EXPERT_FRAME_DURATION_REQUEST, request);
+   lo_opus_multistream_encoder_ctl(st->ms, lo_OPUS_SET_EXPERT_FRAME_DURATION_REQUEST, request);
 }
 
 /* The opusenc ctl sequence; bitrate is already limited to 750 kbps per channel. */
 static void fl_msenc_setup(fl_msenc *st, const fl_options *opt, int lsb_depth) {
    int f = opt->frame_ms_x10;
-   fl_msenc_set_duration(st, f == 25 ? oe_OPUS_FRAMESIZE_2_5_MS : f == 50 ? oe_OPUS_FRAMESIZE_5_MS :
-         f == 100 ? oe_OPUS_FRAMESIZE_10_MS : f == 400 ? oe_OPUS_FRAMESIZE_40_MS : f == 600 ? oe_OPUS_FRAMESIZE_60_MS :
-         f == 800 ? oe_OPUS_FRAMESIZE_80_MS : f == 1000 ? oe_OPUS_FRAMESIZE_100_MS : f == 1200 ? oe_OPUS_FRAMESIZE_120_MS :
-         oe_OPUS_FRAMESIZE_20_MS);
-   oe_opus_multistream_encoder_ctl(st->ms, oe_OPUS_SET_BITRATE_REQUEST, (oe_opus_int32)opt->bitrate);
-   oe_opus_multistream_encoder_ctl(st->ms, oe_OPUS_SET_VBR_REQUEST, (oe_opus_int32)opt->vbr);
-   if (opt->vbr) oe_opus_multistream_encoder_ctl(st->ms, oe_OPUS_SET_VBR_CONSTRAINT_REQUEST, (oe_opus_int32)opt->cvbr);
-   oe_opus_multistream_encoder_ctl(st->ms, oe_OPUS_SET_SIGNAL_REQUEST, (oe_opus_int32)(opt->signal == 1 ?
-         oe_OPUS_SIGNAL_MUSIC : opt->signal == 2 ? oe_OPUS_SIGNAL_VOICE : oe_OPUS_AUTO));
-   oe_opus_multistream_encoder_ctl(st->ms, oe_OPUS_SET_COMPLEXITY_REQUEST, (oe_opus_int32)opt->complexity);
-   oe_opus_multistream_encoder_ctl(st->ms, oe_OPUS_SET_PACKET_LOSS_PERC_REQUEST, (oe_opus_int32)opt->expect_loss);
-   oe_opus_multistream_encoder_ctl(st->ms, oe_OPUS_SET_LSB_DEPTH_REQUEST, (oe_opus_int32)lsb_depth);
-   if (opt->no_phase_inv) oe_opus_multistream_encoder_ctl(st->ms, oe_OPUS_SET_PHASE_INVERSION_DISABLED_REQUEST, (oe_opus_int32)1);
+   fl_msenc_set_duration(st, f == 25 ? lo_OPUS_FRAMESIZE_2_5_MS : f == 50 ? lo_OPUS_FRAMESIZE_5_MS :
+         f == 100 ? lo_OPUS_FRAMESIZE_10_MS : f == 400 ? lo_OPUS_FRAMESIZE_40_MS : f == 600 ? lo_OPUS_FRAMESIZE_60_MS :
+         f == 800 ? lo_OPUS_FRAMESIZE_80_MS : f == 1000 ? lo_OPUS_FRAMESIZE_100_MS : f == 1200 ? lo_OPUS_FRAMESIZE_120_MS :
+         lo_OPUS_FRAMESIZE_20_MS);
+   lo_opus_multistream_encoder_ctl(st->ms, lo_OPUS_SET_BITRATE_REQUEST, (lo_opus_int32)opt->bitrate);
+   lo_opus_multistream_encoder_ctl(st->ms, lo_OPUS_SET_VBR_REQUEST, (lo_opus_int32)opt->vbr);
+   if (opt->vbr) lo_opus_multistream_encoder_ctl(st->ms, lo_OPUS_SET_VBR_CONSTRAINT_REQUEST, (lo_opus_int32)opt->cvbr);
+   lo_opus_multistream_encoder_ctl(st->ms, lo_OPUS_SET_SIGNAL_REQUEST, (lo_opus_int32)(opt->signal == 1 ?
+         lo_OPUS_SIGNAL_MUSIC : opt->signal == 2 ? lo_OPUS_SIGNAL_VOICE : lo_OPUS_AUTO));
+   lo_opus_multistream_encoder_ctl(st->ms, lo_OPUS_SET_COMPLEXITY_REQUEST, (lo_opus_int32)opt->complexity);
+   lo_opus_multistream_encoder_ctl(st->ms, lo_OPUS_SET_PACKET_LOSS_PERC_REQUEST, (lo_opus_int32)opt->expect_loss);
+   lo_opus_multistream_encoder_ctl(st->ms, lo_OPUS_SET_LSB_DEPTH_REQUEST, (lo_opus_int32)lsb_depth);
+   if (opt->no_phase_inv) lo_opus_multistream_encoder_ctl(st->ms, lo_OPUS_SET_PHASE_INVERSION_DISABLED_REQUEST, (lo_opus_int32)1);
 }
 
 /* analysis_frame_size samples are available; the frame size is the expert duration. */
 static int fl_msenc_encode(fl_msenc *st, const float *pcm, int analysis_frame_size, unsigned char *data, fl_i32 max_bytes) {
-   return oe_opus_multistream_encode_float(st->ms, pcm, analysis_frame_size, data, max_bytes);
+   return lo_opus_multistream_encode_float(st->ms, pcm, analysis_frame_size, data, max_bytes);
 }
 
 typedef struct {
@@ -587,7 +587,7 @@ static int fl_opus_start(fl_sink *s, const fl_format *f) {
    e->st = fl_msenc_create(C, family, &err);
    if (f->rate != 48000) {
       e->have_re = 1;
-      if ((ret = fl_resampler_init_sin(&e->re, C, f->rate, 48000, fl_sin)) != FL_OK) goto done;
+      if ((ret = fl_resampler_init(&e->re, C, f->rate, 48000)) != FL_OK) goto done;
       e->lpc_buffer = (float*)calloc((OPE_LPC_INPUT+OPE_LPC_PADDING)*C, sizeof(float));
       if (!e->lpc_buffer) {
          ret = FL_ERR_ALLOC;
@@ -610,7 +610,7 @@ static int fl_opus_start(fl_sink *s, const fl_format *f) {
       unsigned char head[21+255];
       unsigned char *tags = NULL;
       size_t tlen = 0;
-      const char *vendor = "flapus (libopus 1.6.1)";
+      const char *vendor = "flapus (libopus " lo_PACKAGE_VERSION ")";
       unsigned char n4[4];
       int ncom = 1, padded, pad, i;
       e->global_granule_offset = fl_msenc_lookahead(e->st);

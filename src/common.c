@@ -1,4 +1,4 @@
-/* ---- Common types, helpers and the range coder ---- */
+/* ---- Common types and helpers ---- */
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -37,15 +37,12 @@ typedef int fl_i32;
 typedef unsigned int fl_u32;
 typedef long long fl_i64;
 typedef unsigned long long fl_u64;
-typedef struct { float r, i; } fl_cpx;
 
 #define FL_MIN(a,b) ((a) < (b) ? (a) : (b))
 #define FL_MAX(a,b) ((a) > (b) ? (a) : (b))
 #define FL_MAX_RATE 1048575  /* highest sample rate (FLAC STREAMINFO limit) */
 #define IMIN(a,b) ((a) < (b) ? (a) : (b))
 #define IMAX(a,b) ((a) > (b) ? (a) : (b))
-#define FL_FRAC_MUL16(a,b) ((16384+((fl_i32)(fl_i16)(a)*(fl_i16)(b)))>>15)
-#define FL_CLEAR(p,n) memset((p), 0, (n)*sizeof(*(p)))
 #define FL_COPY(d,s,n) memmove((d), (s), (n)*sizeof(*(d)))
 
 /* UTF-8 paths on Windows. A path that is valid UTF-8 is opened with the wide API, so
@@ -284,162 +281,6 @@ static int fl_ilog(fl_u32 x) {
    while (x) { r++; x >>= 1; }
    return r;
 }
-#if defined(__GNUC__)
-#define EC_ILOG(x) (32 - __builtin_clz(x))
-#else
-#define EC_ILOG(x) fl_ilog(x)
-#endif
 
 /* Float to int with round-to-nearest-even (matches lrintf). */
 static int fl_float2int(float x) { return (int)lrintf(x); }
-
-/* ---- Range coder (RFC 6716 section 4.1 / 5.1) ---- */
-#define EC_SYM_BITS 8
-#define EC_CODE_BITS 32
-#define EC_SYM_MAX ((1U<<EC_SYM_BITS)-1)
-#define EC_CODE_TOP (1U<<(EC_CODE_BITS-1))
-#define EC_CODE_BOT (EC_CODE_TOP>>EC_SYM_BITS)
-#define EC_CODE_EXTRA ((EC_CODE_BITS-2)%EC_SYM_BITS+1)
-#define EC_WINDOW_SIZE 32
-#define EC_UINT_BITS 8
-#define BITRES 3
-
-typedef struct {
-   unsigned char *buf;
-   fl_u32 storage;
-   fl_u32 end_offs;
-   fl_u32 end_window;
-   int nend_bits;
-   int nbits_total;
-   fl_u32 offs;
-   fl_u32 rng;
-   fl_u32 val;
-   fl_u32 ext;
-   int rem;
-   int error;
-} ec_ctx;
-
-static int ec_tell(ec_ctx *e) { return e->nbits_total - EC_ILOG(e->rng); }
-
-static fl_u32 ec_tell_frac(ec_ctx *e) {
-   static const unsigned correction[8] = {35733, 38967, 42495, 46340, 50535, 55109, 60097, 65535};
-   fl_u32 nbits, r;
-   int l;
-   unsigned b;
-   nbits = (fl_u32)e->nbits_total << BITRES;
-   l = EC_ILOG(e->rng);
-   r = e->rng >> (l-16);
-   b = (r>>12)-8;
-   b += r > correction[b];
-   l = (l<<3)+b;
-   return nbits-l;
-}
-
-/* Decoder */
-static int ec_read_byte(ec_ctx *d) { return d->offs < d->storage ? d->buf[d->offs++] : 0; }
-static int ec_read_byte_from_end(ec_ctx *d) {
-   return d->end_offs < d->storage ? d->buf[d->storage - ++(d->end_offs)] : 0;
-}
-static void ec_dec_normalize(ec_ctx *d) {
-   while (d->rng <= EC_CODE_BOT) {
-      int sym;
-      d->nbits_total += EC_SYM_BITS;
-      d->rng <<= EC_SYM_BITS;
-      sym = d->rem;
-      d->rem = ec_read_byte(d);
-      sym = (sym<<EC_SYM_BITS|d->rem)>>(EC_SYM_BITS-EC_CODE_EXTRA);
-      d->val = ((d->val<<EC_SYM_BITS)+(EC_SYM_MAX&~sym))&(EC_CODE_TOP-1);
-   }
-}
-static void ec_dec_init(ec_ctx *d, unsigned char *buf, fl_u32 storage) {
-   d->buf = buf;
-   d->storage = storage;
-   d->end_offs = 0;
-   d->end_window = 0;
-   d->nend_bits = 0;
-   d->nbits_total = EC_CODE_BITS+1-((EC_CODE_BITS-EC_CODE_EXTRA)/EC_SYM_BITS)*EC_SYM_BITS;
-   d->offs = 0;
-   d->rng = 1U<<EC_CODE_EXTRA;
-   d->rem = ec_read_byte(d);
-   d->val = d->rng-1-(d->rem>>(EC_SYM_BITS-EC_CODE_EXTRA));
-   d->error = 0;
-   d->ext = 0;
-   ec_dec_normalize(d);
-}
-static unsigned ec_decode(ec_ctx *d, unsigned ft) {
-   unsigned s;
-   d->ext = d->rng/ft;
-   s = (unsigned)(d->val/d->ext);
-   return ft-FL_MIN(s+1, ft);
-}
-static unsigned ec_decode_bin(ec_ctx *d, unsigned bits) {
-   unsigned s;
-   d->ext = d->rng>>bits;
-   s = (unsigned)(d->val/d->ext);
-   return (1U<<bits)-FL_MIN(s+1U, 1U<<bits);
-}
-static void ec_dec_update(ec_ctx *d, unsigned fl, unsigned fh, unsigned ft) {
-   fl_u32 s = d->ext*(ft-fh);
-   d->val -= s;
-   d->rng = fl > 0 ? d->ext*(fh-fl) : d->rng-s;
-   ec_dec_normalize(d);
-}
-static int ec_dec_bit_logp(ec_ctx *d, unsigned logp) {
-   fl_u32 r = d->rng, v = d->val, s = r>>logp;
-   int ret = v < s;
-   if (!ret) d->val = v-s;
-   d->rng = ret ? s : r-s;
-   ec_dec_normalize(d);
-   return ret;
-}
-static int ec_dec_icdf(ec_ctx *d, const unsigned char *icdf, unsigned ftb) {
-   fl_u32 s = d->rng, v = d->val, r = s>>ftb, t;
-   int ret = -1;
-   do {
-      t = s;
-      s = r*icdf[++ret];
-   } while (v < s);
-   d->val = v-s;
-   d->rng = t-s;
-   ec_dec_normalize(d);
-   return ret;
-}
-static fl_u32 ec_dec_bits(ec_ctx *d, unsigned bits) {
-   fl_u32 window = d->end_window, ret;
-   int available = d->nend_bits;
-   if ((unsigned)available < bits) {
-      do {
-         window |= (fl_u32)ec_read_byte_from_end(d)<<available;
-         available += EC_SYM_BITS;
-      } while (available <= EC_WINDOW_SIZE-EC_SYM_BITS);
-   }
-   ret = window&(((fl_u32)1<<bits)-1U);
-   window >>= bits;
-   available -= bits;
-   d->end_window = window;
-   d->nend_bits = available;
-   d->nbits_total += bits;
-   return ret;
-}
-static fl_u32 ec_dec_uint(ec_ctx *d, fl_u32 ft) {
-   unsigned ft1, s;
-   int ftb;
-   ft--;
-   ftb = EC_ILOG(ft);
-   if (ftb > EC_UINT_BITS) {
-      fl_u32 t;
-      ftb -= EC_UINT_BITS;
-      ft1 = (unsigned)(ft>>ftb)+1;
-      s = ec_decode(d, ft1);
-      ec_dec_update(d, s, s+1, ft1);
-      t = (fl_u32)s<<ftb|ec_dec_bits(d, ftb);
-      if (t <= ft) return t;
-      d->error = 1;
-      return ft;
-   } else {
-      ft++;
-      s = ec_decode(d, (unsigned)ft);
-      ec_dec_update(d, s, s+1, (unsigned)ft);
-      return s;
-   }
-}

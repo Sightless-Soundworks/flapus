@@ -99,7 +99,7 @@ static void usage(FILE *f) {
 static void version(void) {
    printf("flapus %s\n", FLAPUS_VERSION);
 #ifdef FLAPUS_HAVE_ENCODER
-   printf("Opus encoder: libopus 1.6.1\n");
+   printf("Opus encoder: libopus %s\n", lo_PACKAGE_VERSION);
 #else
    printf("Opus encoder: not included\n");
 #endif

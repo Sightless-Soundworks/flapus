@@ -1,9 +1,8 @@
-# Encodes the deterministic test signals with a flapus binary and prints one SHA-256
-# over all Opus and FLAC files. Every build, on every system, must print the same.
+# Encodes the deterministic test signals with a flapus binary, decodes some of the files
+# again, and prints one SHA-256 over all outputs. Every build, on every system, must
+# print the same.
 #
 #   python test/crosscheck.py <flapus binary> [<work directory>]
-#
-# Decoded WAV files are only checked for errors: the decoders use libm.
 import hashlib, os, subprocess, sys
 
 exe = os.path.abspath(sys.argv[1])
@@ -22,6 +21,7 @@ cases = [  # output name, input, options
     ('stereo44-8.flac', 'stereo44.wav', ['--level', '8', '--lax']),
     ('mono48.flac', 'mono48.wav', []),
     ('stereo44-dec.wav', 'stereo44.opus', []),
+    ('stereo44-24k-dec.wav', 'stereo44-24k.opus', ['--float']),
     ('mono48-dec.flac', 'mono48.opus', []),
 ]
 lines = []
@@ -30,8 +30,6 @@ for out, src, opts in cases:
     # FLAC output is verified (-V), so every build also runs the encoder's self-check
     cmd = [exe, '-s', '-f', '--serial', '1'] if out.endswith('.opus') else [exe, '-s', '-f'] + (['-V'] if out.endswith('.flac') else [])
     subprocess.run(cmd+opts+[os.path.join(work, src), o], check=True)
-    if out.endswith('.wav') or out.endswith('-dec.flac'):
-        continue
     lines.append('%s  %s' % (hashlib.sha256(open(o, 'rb').read()).hexdigest(), out))
 print('\n'.join(lines))
 digest = hashlib.sha256('\n'.join(lines).encode()).hexdigest()

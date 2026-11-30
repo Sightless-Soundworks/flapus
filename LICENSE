@@ -37,14 +37,15 @@ The FLAC encoder and decoder were written for flapus from the FLAC specification
 coefficient quantization follow libFLAC's documented behaviour (BSD, Copyright
 Xiph.Org Foundation and Josh Coalson). FLAC is free of patents.
 
-The Opus encoder is libopus 1.6.1 itself, generated from its sources by
-tools/gen_opus_enc.py. The rest of the Opus part is a reimplementation of the Opus
-reference software, with algorithms and tables derived from the projects below.
+The Opus encoder and decoder are libopus itself, generated from its sources (git,
+the commit is named in src/libopus.c) by tools/gen_libopus.py. The rest of the Opus
+part is a reimplementation of the Opus reference software, with algorithms and tables
+derived from the projects below.
 Their copyright notices and licenses follow, as they require.
 
 ==============================================================================
 
-libopus 1.6.1 (codec: CELT, SILK, analysis, multistream, repacketizer)
+libopus (codec: CELT, SILK, analysis, multistream, repacketizer, encoder and decoder)
 
 Copyright 2001-2023 Xiph.Org, Skype Limited, Octasic,
                     Jean-Marc Valin, Timothy B. Terriberry,

@@ -34,8 +34,9 @@
 
    More documentation: README.md in https://github.com/Sightless-Soundworks/flapus
 
-   Opus: the libopus 1.6.1 encoder itself and a decoder based on libopus 1.6.1. Compile
-   with floating point contraction disabled (-ffp-contract=off); never use -ffast-math.
+   Opus: the libopus encoder and decoder themselves (libopus git, version in
+   src/libopus.c). Compile with floating point contraction disabled
+   (-ffp-contract=off); never use -ffast-math.
    FLAC: own encoder (smallest files, see README) and a complete RFC 9639 decoder.
 
    The Opus part is derived from the Opus reference implementation
@@ -287,7 +288,7 @@ FLDEF void fl_opus_ms_decoder_set_gain(fl_opus_ms_decoder *dec, int gain_q8);
 FLDEF int fl_opus_ms_decode_float(fl_opus_ms_decoder *dec, const unsigned char *packet, int len, float *pcm, int max_frame_size);
 
 /* ---- Opus encoder ----
-   libopus 1.6.1 (float) in plain C99, for every compiler and CPU. Define
+   libopus (float) in plain C99, for every compiler and CPU. Define
    FLAPUS_NO_ENCODER to leave it out. The output is the same on every platform when
    float and double arithmetic has no excess precision (FLT_EVAL_METHOD 0; on 32-bit x86
    build with -msse2 -mfpmath=sse) and no contraction (see above). */

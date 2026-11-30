@@ -4,8 +4,8 @@ name: build
 #
 # Every push builds flapus for Windows (x86, x64), Linux (x64, arm64, static) and macOS
 # (Intel, Apple Silicon), plus an MSVC build that is only tested. Each build runs the
-# tests and encodes the same test signals; the compare job fails unless every build
-# wrote exactly the same Opus and FLAC files. A push to main with a new version
+# tests and encodes and decodes the same test signals; the compare job fails unless every
+# build wrote exactly the same files. A push to main with a new version
 # (FLAPUS_VERSION_* in src/api.h) publishes the release V<version>.
 #
 # The Windows builds are reproducible: the same commit and devkit give the same exe,
@@ -34,6 +34,22 @@ env:
   CFLAGS: -O2 -ffp-contract=off -fno-ident -s -Wl,--no-insert-timestamp -Wl,--gc-sections
 
 jobs:
+  # src/libopus.c is generated from the submodule third_party/opus; a hand edit, or a
+  # new submodule commit without a new src/libopus.c, must not reach a release. The
+  # full history gives the generator the version (git describe).
+  libopus:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+          fetch-depth: 0
+      - name: src/libopus.c matches third_party/opus
+        run: |
+          git -C third_party/opus fetch -q --tags origin
+          python3 tools/gen_libopus.py
+          git diff --exit-code -- src/libopus.c || { echo "src/libopus.c is out of date: run python3 tools/gen_libopus.py"; exit 1; }
+
   windows:
     runs-on: windows-latest
     # One output per arch; GitHub combines the outputs of the matrix jobs.
@@ -160,8 +176,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "api test failed" }
           Write-Host "api: ok"
 
-      # One digest over all Opus and FLAC files; the compare job checks that every
-      # build wrote the same.
+      # One digest over all Opus, FLAC and decoded files; the compare job checks that
+      # every build wrote the same.
       - name: Encode the test signals
         id: check
         shell: pwsh
@@ -291,7 +307,7 @@ jobs:
     needs: [windows, msvc, linux, macos]
     runs-on: ubuntu-latest
     steps:
-      - name: Every build writes the same Opus and FLAC files
+      - name: Every build writes the same files
         env:
           D: >-
             windows-x86=${{ needs.windows.outputs.digest-x86 }}
@@ -310,14 +326,14 @@ jobs:
             test -z "$ref" && ref=$d
             test "$d" = "$ref" || { echo "different output: $kv"; exit 1; }
           done
-          echo "all builds: identical Opus and FLAC output"
+          echo "all builds: identical Opus, FLAC and decoded output"
 
   # A push to main whose version has no tag V<version> yet -> the release V<version>
   # with the exes and flapus.h; the notes list the commits since the previous
   # release. GitHub shows the SHA-256 of every asset.
   release:
     if: github.ref == 'refs/heads/main'
-    needs: [windows, compare]
+    needs: [libopus, windows, compare]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -360,7 +376,7 @@ jobs:
             echo "- \`flapus-linux-x64\`, \`flapus-linux-arm64\`: Linux, static, for any distribution."
             echo "- \`flapus-macos-x64\`, \`flapus-macos-arm64\`: macOS on Intel (10.13 and later) and Apple Silicon."
             echo "- \`flapus.h\`: the single-file library, with the license texts at its end."
-            echo "- Every build writes the same Opus and FLAC files, byte for byte; the build flags are in .github/workflows/build.yml."
+            echo "- Every build writes the same Opus, FLAC and WAV files, byte for byte; the build flags are in .github/workflows/build.yml."
           } > notes.md
           cat notes.md
           chmod +x flapus-linux-* flapus-macos-*
