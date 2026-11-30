@@ -21,26 +21,35 @@ typedef struct {
    size_t pageno;
    fl_out *out;
    fl_i64 written;  /* bytes written (ftell does not work on pipes) */
-   int error;
+   int error;       /* FL_OK, FL_ERR_IO or FL_ERR_ALLOC; once set, nothing more is packed */
 } fl_oggp;
 
-static void fl_oggp_reserve(unsigned char **p, size_t *cap, size_t need) {
+static int fl_oggp_reserve(unsigned char **p, size_t *cap, size_t need) {
    if (need > *cap) {
       size_t n = need*3/2+1024;
-      *p = (unsigned char*)realloc(*p, n);
+      unsigned char *t = (unsigned char*)realloc(*p, n);
+      if (!t) return -1;
+      *p = t;
       *cap = n;
    }
+   return 0;
 }
 static void fl_oggp_flush(fl_oggp *o) {
    size_t nb_lacing;
    int cont = 0;
-   if (o->lacing_fill == o->lacing_begin) return;
+   if (o->error || o->lacing_fill == o->lacing_begin) return;
    nb_lacing = o->lacing_fill-o->lacing_begin;
    do {
       fl_oggp_page *p;
       if (o->pages_fill >= o->pages_cap) {
-         o->pages_cap = 1+o->pages_cap*3/2;
-         o->pages = (fl_oggp_page*)realloc(o->pages, o->pages_cap*sizeof(*o->pages));
+         size_t cap = 1+o->pages_cap*3/2;
+         fl_oggp_page *t = (fl_oggp_page*)realloc(o->pages, cap*sizeof(*o->pages));
+         if (!t) {
+            o->error = FL_ERR_ALLOC;
+            return;
+         }
+         o->pages = t;
+         o->pages_cap = cap;
       }
       p = &o->pages[o->pages_fill++];
       p->granulepos = o->curr_granule;
@@ -91,7 +100,7 @@ static void fl_oggp_write_pages(fl_oggp *o) {
       crc = fl_ogg_crc(crc, h, hs);
       crc = fl_ogg_crc(crc, o->buf+p->buf_pos, p->buf_size);
       fl_put_le32(h+22, crc);
-      if (fl_out_write(o->out, h, hs) != hs || fl_out_write(o->out, o->buf+p->buf_pos, p->buf_size) != p->buf_size) o->error = 1;
+      if (fl_out_write(o->out, h, hs) != hs || fl_out_write(o->out, o->buf+p->buf_pos, p->buf_size) != p->buf_size) o->error = FL_ERR_IO;
       o->written += hs+p->buf_size;
    }
    o->pages_fill = 0;
@@ -100,10 +109,14 @@ static void fl_oggp_commit(fl_oggp *o, const unsigned char *data, int bytes, fl_
    size_t i, nb_255s = bytes/255;
    if (o->lacing_fill-o->lacing_begin+nb_255s+1 > 255 || (o->muxing_delay && granulepos-o->last_granule > o->muxing_delay))
       fl_oggp_flush(o);
-   fl_oggp_reserve(&o->buf, &o->buf_cap, o->buf_fill+bytes);
+   if (o->error) return;
+   if (fl_oggp_reserve(&o->buf, &o->buf_cap, o->buf_fill+bytes) < 0 ||
+       fl_oggp_reserve(&o->lacing, &o->lacing_cap, o->lacing_fill+nb_255s+1) < 0) {
+      o->error = FL_ERR_ALLOC;
+      return;
+   }
    memcpy(o->buf+o->buf_fill, data, bytes);
    o->buf_fill += bytes;
-   fl_oggp_reserve(&o->lacing, &o->lacing_cap, o->lacing_fill+nb_255s+1);
    for (i = 0; i < nb_255s; i++) o->lacing[o->lacing_fill+i] = 255;
    o->lacing[o->lacing_fill+nb_255s] = (unsigned char)(bytes-255*nb_255s);
    o->lacing_fill += nb_255s+1;
@@ -324,7 +337,7 @@ static void fl_ope_encode_buffer(fl_ope *e) {
       nbBytes = fl_msenc_encode(e->st, &e->buffer[e->channels*e->buffer_start], e->buffer_end-e->buffer_start,
             e->packet, max_packet_size);
       if (nbBytes < 0) {
-         e->ogg.error = 1;
+         e->ogg.error = FL_ERR_IO;
          return;
       }
       e->curr_granule += e->frame_size;
@@ -406,10 +419,14 @@ static void fl_ope_drain(fl_ope *e) {
    fl_ope_encode_buffer(e);
 }
 
-static void fl_put_bytes(unsigned char **p, size_t *len, const void *src, size_t n) {
-   *p = (unsigned char*)realloc(*p, *len+n);
-   memcpy(*p+*len, src, n);
+/* Appends n bytes; returns -1 (and keeps *p) if out of memory. */
+static int fl_put_bytes(unsigned char **p, size_t *len, const void *src, size_t n) {
+   unsigned char *t = (unsigned char*)realloc(*p, *len+n);
+   if (!t) return -1;
+   memcpy(t+*len, src, n);
+   *p = t;
    *len += n;
+   return 0;
 }
 
 /* Encodes a WAV file to Ogg Opus like opusenc (opus-tools git) and libopusenc 0.3. */
@@ -527,11 +544,10 @@ static int fl_opus_skip_tag(const char *t) {
           fl_tag_is(t, "REPLAYGAIN_TRACK_PEAK") || fl_tag_is(t, "REPLAYGAIN_REFERENCE_LOUDNESS");
 }
 
-static void fl_put_comment(unsigned char **tags, size_t *tlen, const char *c) {
+static int fl_put_comment(unsigned char **tags, size_t *tlen, const char *c) {
    unsigned char n4[4];
    fl_put_le32(n4, (fl_u32)strlen(c));
-   fl_put_bytes(tags, tlen, n4, 4);
-   fl_put_bytes(tags, tlen, c, strlen(c));
+   return fl_put_bytes(tags, tlen, n4, 4) | fl_put_bytes(tags, tlen, c, strlen(c));
 }
 
 /* Opus output: the opusenc main loop fed by any source (960-sample reads, WAV to Vorbis
@@ -608,11 +624,11 @@ static int fl_opus_start(fl_sink *s, const fl_format *f) {
    {
       /* OpusHead and OpusTags pages */
       unsigned char head[21+255];
-      unsigned char *tags = NULL;
+      unsigned char *tags = NULL, *t;
       size_t tlen = 0;
       const char *vendor = "flapus (libopus " lo_PACKAGE_VERSION ")";
       unsigned char n4[4];
-      int ncom = 1, padded, pad, i;
+      int ncom = 1, padded, pad, i, oom = 0;
       e->global_granule_offset = fl_msenc_lookahead(e->st);
       memcpy(head, "OpusHead", 8);
       head[8] = 1;
@@ -628,29 +644,34 @@ static int fl_opus_start(fl_sink *s, const fl_format *f) {
       }
       fl_oggp_commit(&e->ogg, head, family != 0 ? 21+C : 19, 0, 0);
       fl_oggp_flush(&e->ogg);
-      fl_put_bytes(&tags, &tlen, "OpusTags", 8);
+      oom |= fl_put_bytes(&tags, &tlen, "OpusTags", 8);
       fl_put_le32(n4, (fl_u32)strlen(vendor));
-      fl_put_bytes(&tags, &tlen, n4, 4);
-      fl_put_bytes(&tags, &tlen, vendor, strlen(vendor));
+      oom |= fl_put_bytes(&tags, &tlen, n4, 4);
+      oom |= fl_put_bytes(&tags, &tlen, vendor, strlen(vendor));
       if (opt->comment_options) ncom++;
       if (r128[0]) ncom++;
       for (i = 0; i < f->ntags; i++) ncom += !fl_opus_skip_tag(f->tags[i]);
       fl_put_le32(n4, ncom);
-      fl_put_bytes(&tags, &tlen, n4, 4);
-      fl_put_comment(&tags, &tlen, "ENCODER=flapus");
+      oom |= fl_put_bytes(&tags, &tlen, n4, 4);
+      oom |= fl_put_comment(&tags, &tlen, "ENCODER=flapus");
       if (opt->comment_options) {
          char c2[300];
          snprintf(c2, sizeof(c2), "ENCODER_OPTIONS=%s", opt->comment_options);
-         fl_put_comment(&tags, &tlen, c2);
+         oom |= fl_put_comment(&tags, &tlen, c2);
       }
       for (i = 0; i < f->ntags; i++)
-         if (!fl_opus_skip_tag(f->tags[i])) fl_put_comment(&tags, &tlen, f->tags[i]);
-      if (r128[0]) fl_put_comment(&tags, &tlen, r128);
+         if (!fl_opus_skip_tag(f->tags[i])) oom |= fl_put_comment(&tags, &tlen, f->tags[i]);
+      if (r128[0]) oom |= fl_put_comment(&tags, &tlen, r128);
       /* opusenc --padding: reserve at least that many bytes and fill up the last
          Ogg segment; with 0 the tags are written without any padding */
       pad = opt->padding;
       padded = pad > 0 ? (int)((tlen+(size_t)pad+255)/255*255-1) : (int)tlen;
-      tags = (unsigned char*)realloc(tags, padded);
+      if (oom || !(t = (unsigned char*)realloc(tags, padded))) {
+         free(tags);
+         ret = FL_ERR_ALLOC;
+         goto done;
+      }
+      tags = t;
       memset(tags+tlen, 0, padded-tlen);
       fl_oggp_commit(&e->ogg, tags, padded, 0, 0);
       fl_oggp_flush(&e->ogg);
@@ -658,7 +679,7 @@ static int fl_opus_start(fl_sink *s, const fl_format *f) {
       fl_oggp_compact(&e->ogg);
       free(tags);
    }
-   ret = e->ogg.error ? FL_ERR_IO : FL_OK;
+   ret = e->ogg.error;
 done:
    return ret;
 }
@@ -701,7 +722,7 @@ static int fl_opus_write(fl_sink *s, const fl_i32 *pcm, int n) {
    }
    o->base.out_bytes = o->e->ogg.written;
    o->base.out_frames += frames_in;
-   return o->e->ogg.error ? FL_ERR_IO : FL_OK;
+   return o->e->ogg.error;
 }
 
 static int fl_opus_finish(fl_sink *s) {
@@ -710,7 +731,7 @@ static int fl_opus_finish(fl_sink *s) {
    fl_opus_flush_read(o);  /* the last, short read (possibly empty) */
    fl_ope_drain(o->e);
    o->base.out_bytes = o->e->ogg.written;  /* the drained pages count for the final ratio */
-   ret = o->e->ogg.error ? FL_ERR_IO : FL_OK;
+   ret = o->e->ogg.error;
    if (fl_out_close(o->e->ogg.out) != FL_OK) ret = FL_ERR_IO;
    o->e->ogg.out = NULL;
    return ret;
