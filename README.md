@@ -84,7 +84,8 @@ file extension (`.wav`, `.flac`, `.opus`) unless `--format wav|flac|opus` is giv
 Without an output, a FLAC or Opus file is converted onto itself, FLAC to FLAC or Opus to
 Opus (Opus is encoded again, so it loses a little quality each time). WAV input, stdin
 and Ogg FLAC need an output. Options may also follow the file names, and `--` ends the
-options (for a file name that starts with `-`).
+options (for a file name that starts with `-`). An output folder that does not exist
+is created, and removed again if the conversion fails.
 
 ```bash
 flapus music.wav music.flac                   # FLAC subset file (level 5)

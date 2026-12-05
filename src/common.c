@@ -275,6 +275,96 @@ static int fl_rename_over(const char *from, const char *to) {
 #endif
 }
 
+/* Creates (create 1) or removes an empty (0) folder. Returns 0 on success. */
+static int fl_dir_op(const char *path, int create) {
+#ifdef _WIN32
+   wchar_t *w = fl_widen(path);
+   int ok;
+   if (w) ok = create ? CreateDirectoryW(w, NULL) : RemoveDirectoryW(w);
+   else ok = create ? CreateDirectoryA(path, NULL) : RemoveDirectoryA(path);
+   free(w);
+   return ok ? 0 : -1;
+#elif defined(__unix__) || defined(__APPLE__)
+   return create ? mkdir(path, 0777) : rmdir(path);
+#else
+   (void)path;
+   (void)create;
+   return -1;
+#endif
+}
+
+static int fl_is_sep(char c) {
+#ifdef _WIN32
+   if (c == '\\') return 1;
+#endif
+   return c == '/';
+}
+
+/* Calls f(d cut after the folder name, its length, u) for each folder of the path d (n
+   bytes) below the root ("/", "C:\", "\\server\share\"), outermost first (last_first:
+   innermost first), until f returns nonzero; returns that, or 0. */
+static int fl_each_dir(char *d, size_t n, int last_first, int (*f)(char *d, size_t at, void *u), void *u) {
+   size_t start = 0, i, k;
+   int r;
+   if (n >= 2 && fl_is_sep(d[0]) && fl_is_sep(d[1]))
+      for (k = 0; start < n && k < 4; start++) k += fl_is_sep(d[start]);
+   for (k = 0; k < n; k++) {
+      char c;
+      i = last_first ? n-1-k : k;
+      if (i < start || i == 0 || !fl_is_sep(d[i]) || fl_is_sep(d[i-1])) continue;
+#ifdef _WIN32
+      if (d[i-1] == ':') continue;  /* a drive such as "C:" */
+#endif
+      c = d[i];
+      d[i] = 0;
+      r = f(d, i, u);
+      d[i] = c;
+      if (r) return r;
+   }
+   return 0;
+}
+
+static int fl_make_one(char *d, size_t at, void *u) {
+   if (fl_file_exists(d)) return 0;
+   if (fl_dir_op(d, 1) != 0) return -1;
+   if (!*(size_t*)u) *(size_t*)u = at;
+   return 0;
+}
+
+static int fl_remove_one(char *d, size_t at, void *u) {
+   if (at >= *(size_t*)u) fl_dir_op(d, 0);
+   return 0;
+}
+
+/* Removes the folders that fl_make_dirs(path) created (first: its result), as far as they
+   are empty. */
+static void fl_remove_dirs(const char *path, size_t first) {
+   size_t n = strlen(path);
+   char *d = (char*)malloc(n+1);
+   if (!d || !first) {
+      free(d);
+      return;
+   }
+   memcpy(d, path, n+1);
+   fl_each_dir(d, n, 1, fl_remove_one, &first);
+   free(d);
+}
+
+/* Creates the missing folders of the folder that holds the file path. Returns where the
+   first folder created ends in path (0 if none was needed), or -1 if one cannot be created
+   (then the ones created are removed again). */
+static long fl_make_dirs(const char *path) {
+   size_t n = strlen(path), first = 0;
+   char *d = (char*)malloc(n+1);
+   int r;
+   if (!d) return -1;
+   memcpy(d, path, n+1);
+   r = fl_each_dir(d, n, 0, fl_make_one, &first);
+   free(d);
+   if (r) fl_remove_dirs(path, first);
+   return r ? -1 : (long)first;
+}
+
 /* Number of bits needed to represent x (0 for x==0). */
 static int fl_ilog(fl_u32 x) {
    int r = 0;

@@ -46,6 +46,7 @@ static void usage(FILE *f) {
       "  Without output, a FLAC or Opus file is converted onto itself (FLAC to FLAC,\n"
       "  Opus to Opus); WAV input needs an output.\n"
       "  Use - for stdin or stdout (stdout needs --format).\n"
+      "  A missing output folder is created.\n"
       "  Options may also follow the file names; -- ends the options.\n"
       "General:\n"
       "      --format F       output format: wav, flac or opus (overrides the extension)\n"
@@ -266,6 +267,7 @@ static int run(int argc, char **argv) {
    progress_state ps;
    int i, ret, paths, last, silent = 0, force = 0, delete_input = 0, padding_on = 0, to_stdout, in_place;
    const char *in_path, *out_path, *path[2], **optv;
+   long made = 0;
    double d;
    if (argc < 2) {
       usage(stderr);
@@ -465,6 +467,10 @@ static int run(int argc, char **argv) {
       eprintf("Error: --delete-input-file would delete the output, which is the same file\n");
       return 1;
    }
+   if (!to_stdout && !fl_is_device(out_path) && (made = fl_make_dirs(out_path)) < 0) {
+      eprintf("Error: cannot create the folder for %s\n", out_path);
+      return 1;
+   }
    opt.comment_options = opts[0] ? opts : NULL;
    memset(&ps, 0, sizeof(ps));
    ps.name = strcmp(in_path, "-") == 0 ? "stdin" : in_path;
@@ -474,6 +480,7 @@ static int run(int argc, char **argv) {
       opt.progress_user = &ps;
    }
    ret = fl_convert_file(in_path, out_path, &opt);
+   if (ret != FL_OK && (ret != FL_ERR_CHECKSUM || in_place) && made > 0) fl_remove_dirs(out_path, (size_t)made);
    if (!silent) {
       if (ret == FL_OK && ps.ratio >= 0 && !to_stdout)
          eprintf("\r%s: wrote %lld bytes, ratio=%.3f   \n", ps.name, (long long)fl_file_size(out_path), ps.ratio);
