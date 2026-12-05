@@ -25,7 +25,7 @@ FLDEF const char *fl_error_text(int err) {
    case FL_ERR_CHECKSUM: return "MD5 mismatch: the FLAC input is damaged";
    case FL_ERR_INTERNAL: return "internal FLAC encoder check failed";
    case FL_ERR_NOT_SUBSET: return "bit depth or sample rate outside the FLAC subset (needs --lax)";
-   case FL_ERR_TOO_LARGE: return "tags or picture too large for a FLAC metadata block (16 MB)";
+   case FL_ERR_TOO_LARGE: return "tags, picture or WAV chunk too large for a FLAC metadata block (16 MB)";
    default: return "unknown error";
    }
 }
@@ -351,26 +351,46 @@ static fl_sink *fl_format_wrap(fl_sink *inner, const fl_options *opt, int borrow
    return &p->base;
 }
 
-/* Opens the source for format (from fl_detect_format). */
-static int fl_source_open(int format, fl_inbuf *in, const fl_options *opt, fl_source **src) {
-   if (format == FL_FORMAT_WAV) return fl_wav_open(in, src);
+/* Opens the source for format (from fl_detect_format). keep: foreign metadata of WAV input. */
+static int fl_source_open(int format, fl_inbuf *in, const fl_options *opt, int keep, fl_source **src) {
+   if (format == FL_FORMAT_WAV) return fl_wav_open(in, keep, src);
    if (format == FL_FORMAT_FLAC) return fl_flac_open(in, src);
    return fl_opus_open(in, opt, src);
 }
 
-/* Decodes the whole input into sink: start, write, finish. */
-static int fl_run_source(int format, fl_inbuf *in, const fl_options *opt, fl_sink *sink) {
+/* 1 for an APPLICATION block of foreign metadata (flac's "riff", "w64 " and "aiff"). */
+static int fl_is_foreign(const fl_block *b) {
+   return b->type == 2 && b->len >= 4 && (memcmp(b->data, "riff", 4) == 0 || memcmp(b->data, "w64 ", 4) == 0 ||
+                                          memcmp(b->data, "aiff", 4) == 0);
+}
+
+/* Sets f->tags and f->blocks to what the sink gets from src (new arrays of pointers into src,
+   free them): the input's tags unless opt->remove_tags; the blocks, the foreign ones only
+   with keep. */
+static int fl_sink_meta(const fl_format *src, const fl_options *opt, int keep, fl_format *f) {
+   int i;
+   f->tags = (char**)malloc(sizeof(char*)*(src->ntags+1));
+   f->blocks = (fl_block*)malloc(sizeof(fl_block)*(src->nblocks+1));
+   f->ntags = f->nblocks = 0;
+   if (!f->tags || !f->blocks) return FL_ERR_ALLOC;
+   for (i = 0; i < src->ntags && !opt->remove_tags; i++) f->tags[f->ntags++] = src->tags[i];
+   for (i = 0; i < src->nblocks; i++)
+      if (keep || !fl_is_foreign(&src->blocks[i])) f->blocks[f->nblocks++] = src->blocks[i];
+   return FL_OK;
+}
+
+/* Decodes the whole input into sink: start, write, finish. keep: foreign metadata for the
+   sink (opt->discard_foreign is not set and the output can hold it). */
+static int fl_run_source(int format, fl_inbuf *in, const fl_options *opt, int keep, fl_sink *sink) {
    fl_source *src;
    fl_format f;
-   int ret = fl_source_open(format, in, opt, &src);
+   int ret = fl_source_open(format, in, opt, keep, &src);
    if (ret != FL_OK) return ret;
    f = src->fmt;
-   if (opt->remove_tags) {
-      /* the sink sees no tags (the source still frees them) */
-      f.tags = NULL;
-      f.ntags = 0;
-   }
-   ret = sink->start(sink, &f);
+   /* the sink sees the arrays of fl_sink_meta (the source still frees its own) */
+   if ((ret = fl_sink_meta(&src->fmt, opt, keep, &f)) == FL_OK) ret = sink->start(sink, &f);
+   free(f.tags);
+   free(f.blocks);
    while (ret == FL_OK && (ret = src->step(src, sink)) > 0) ret = FL_OK;
    if (ret == FL_OK) ret = sink->finish(sink);
    if (ret == FL_OK) ret = src->end_status;
@@ -573,7 +593,7 @@ static int fl_convert(fl_inbuf *in, fl_i64 in_size, const char *out_path, const 
        !(sink = fl_progress_wrap(sink, &opt, in_fmt == FL_FORMAT_WAV ? -1 : in_size, &err))) {
       ret = err;
    } else {
-      ret = fl_run_source(in_fmt, in, &opt, sink);
+      ret = fl_run_source(in_fmt, in, &opt, !opt.discard_foreign && out_fmt != FL_FORMAT_OPUS, sink);
       sink->destroy(sink);
    }
 done:
@@ -623,7 +643,7 @@ static int fl_read_all(fl_inbuf *in, const fl_options *opt_in, fl_audio *audio) 
       m.base.destroy = fl_mem_destroy;
       m.a = audio;
       sink = fmt == FL_FORMAT_OPUS ? &m.base : fl_format_wrap(&m.base, &opt, 1, &ret);
-      if (sink) ret = fl_run_source(fmt, in, &opt, sink);
+      if (sink) ret = fl_run_source(fmt, in, &opt, 0, sink);
       if (sink && sink != &m.base) sink->destroy(sink);
       if (ret != FL_OK && ret != FL_ERR_CHECKSUM) fl_audio_free(audio);
    }
@@ -836,7 +856,7 @@ static fl_reader *fl_reader_create(fl_reader *r, const fl_options *opt_in, int *
    if (opt_in) opt = *opt_in;
    else fl_options_init(&opt);
    if ((ret = fl_check_options(&opt)) == FL_OK && (fmt = ret = fl_detect_format(&r->in, (fl_i64)opt.search<<10)) >= 0)
-      ret = fl_source_open(fmt, &r->in, &opt, &r->src);
+      ret = fl_source_open(fmt, &r->in, &opt, 0, &r->src);
    if (ret >= 0) {
       r->q.C = r->src->fmt.channels;
       r->q.base.start = fl_fifo_start;

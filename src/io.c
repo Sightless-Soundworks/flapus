@@ -16,7 +16,7 @@ static int fl_check_options(const fl_options *o) {
    if (o->quality >= 0 && o->bitrate > 0) return FL_ERR_BAD_ARG;
    if (o->signal < 0 || o->signal > 2 || o->expect_loss < 0 || o->expect_loss > 100) return FL_ERR_BAD_ARG;
    if (o->downmix < 0 || o->downmix > 2 || o->padding < 0 || o->padding > 0xFFFFFF) return FL_ERR_BAD_ARG;
-   if ((o->flac_seektable|o->flac_verify|o->keep_time|o->remove_tags) & ~1) return FL_ERR_BAD_ARG;
+   if ((o->flac_seektable|o->flac_verify|o->keep_time|o->remove_tags|o->discard_foreign) & ~1) return FL_ERR_BAD_ARG;
    if (o->serialno < -1 || o->serialno > 4294967295LL || o->search < 0 || o->search > 1<<30) return FL_ERR_BAD_ARG;
    return FL_OK;
 }
@@ -630,11 +630,70 @@ static void fl_wav_close(fl_source *s) {
    free(w);
 }
 
-/* Opens WAV input: the header is read up to the samples. */
-static int fl_wav_open(fl_inbuf *in, fl_source **out) {
+/* Foreign metadata as flac --keep-foreign-metadata stores it: one APPLICATION block "riff"
+   (Wave64: "w64 ") per chunk in file order, the file header first, each chunk whole with
+   its pad bytes but of "data" only the header. Adds the block of hdr (hl bytes) and body
+   (n bytes). */
+static int fl_wav_add_chunk(fl_format *f, int w64, const unsigned char *hdr, int hl, const unsigned char *body, size_t n) {
+   unsigned char *b;
+   int ret;
+   if (4+hl+(fl_u64)n > 0xFFFFFF) return FL_ERR_TOO_LARGE;
+   if (!(b = (unsigned char*)malloc(4+hl+n))) return FL_ERR_ALLOC;
+   memcpy(b, w64 ? "w64 " : "riff", 4);
+   memcpy(b+4, hdr, hl);
+   if (n) memcpy(b+4+hl, body, n);
+   ret = fl_format_add_block(f, 2, b, (int)(4+hl+n)) < 0 ? FL_ERR_ALLOC : FL_OK;
+   free(b);
+   return ret;
+}
+
+/* Adds the chunk whose header ck was just read (contents len, pad bytes after them); the
+   input stays at the contents. *foreign counts the chunks besides "fmt ", "data" and "ds64". */
+static int fl_wav_keep(fl_inbuf *in, fl_format *f, int w64, const unsigned char *ck, fl_u64 len, int pad, int *foreign) {
+   int known = !w64 || memcmp(ck+4, fl_w64_tail, 12) == 0;
+   int data = known && memcmp(ck, "data", 4) == 0;
+   fl_u64 body = data ? 0 : len+pad;
+   if (!known || (!data && memcmp(ck, "fmt ", 4) != 0 && (w64 || memcmp(ck, "ds64", 4) != 0))) (*foreign)++;
+   if (body > 0xFFFFFF) return FL_ERR_TOO_LARGE;
+   if (fl_inbuf_need(in, (size_t)body) < 0) return FL_ERR_ALLOC;
+   return fl_wav_add_chunk(f, w64, ck, w64 ? 24 : 8, in->buf+in->pos, (size_t)FL_MIN(body, (fl_u64)(in->len-in->pos)));
+}
+
+/* Adds the chunks after the samples, from at up to end (-1 = the end of the file); stops at
+   anything that is not a complete chunk. */
+static int fl_wav_keep_tail(fl_inbuf *in, fl_format *f, int w64, fl_i64 at, fl_i64 end, int *foreign) {
+   unsigned char ck[24];
+   int hl = w64 ? 24 : 8, ret, i;
+   if (fl_inbuf_seek(in, at) != 0) return FL_OK;
+   while (end < 0 || fl_inbuf_tell(in)+hl <= end) {
+      fl_u64 len;
+      int pad;
+      if (fl_inbuf_read(in, ck, hl) != (size_t)hl) break;
+      if (w64) {
+         if ((len = fl_get_le64(ck+16)) < 24) break;
+         len -= 24;
+         pad = (int)((8-len%8)%8);
+      } else {
+         for (i = 0; i < 4 && ck[i] >= 0x20 && ck[i] <= 0x7E; i++);
+         if (i < 4) break;  /* not a chunk ID, such as zero bytes at the end */
+         len = fl_get_le32(ck+4);
+         pad = (int)(len&1);
+      }
+      if (memcmp(ck, "data", 4) == 0 || (end >= 0 && fl_inbuf_tell(in)+(fl_i64)len > end)) break;
+      if (len <= 0xFFFFFF && fl_inbuf_need(in, (size_t)len) < 0) return FL_ERR_ALLOC;
+      if (len <= 0xFFFFFF && in->len-in->pos < len) break;  /* cut off */
+      if ((ret = fl_wav_keep(in, f, w64, ck, len, pad, foreign)) != FL_OK) return ret;
+      fl_inbuf_skip(in, len+pad);
+   }
+   return FL_OK;
+}
+
+/* Opens WAV input: the header is read up to the samples. keep: collect the foreign
+   metadata into fmt.blocks (only if there are other chunks than "fmt " and "data"). */
+static int fl_wav_open(fl_inbuf *in, int keep, fl_source **out) {
    unsigned char hdr[40], ck[24], fmt[40];
-   int have_fmt = 0, ret, bytes = 0, C = 0, shift = 0, w64, rf64;
-   fl_i64 data_len = -1, ds64_data = -1;
+   int have_fmt = 0, ret, k, bytes = 0, C = 0, shift = 0, w64, rf64, foreign = 0;
+   fl_i64 data_len = -1, ds64_data = -1, ds64_riff = -1, end;
    fl_wav_src *w = (fl_wav_src*)calloc(1, sizeof(*w));
    fl_format f;
    *out = NULL;
@@ -649,6 +708,16 @@ static int fl_wav_open(fl_inbuf *in, fl_source **out) {
    w64 = memcmp(in->buf+in->pos, fl_w64_riff, 16) == 0;
    rf64 = !w64 && memcmp(in->buf+in->pos, "RIFF", 4) != 0;
    fl_inbuf_read(in, hdr, w64 ? 40 : 12);
+   if (keep) {
+      /* BW64 is stored as RF64, which flac knows */
+      unsigned char h[12];
+      memcpy(h, hdr, 12);
+      if (rf64) memcpy(h, "RF64", 4);
+      if ((k = fl_wav_add_chunk(&f, w64, w64 ? hdr : h, w64 ? 40 : 12, NULL, 0)) != FL_OK) {
+         ret = k;
+         goto fail;
+      }
+   }
    for (;;) {
       fl_u64 len;
       int pad;
@@ -658,12 +727,16 @@ static int fl_wav_open(fl_inbuf *in, fl_source **out) {
          if (len < 24) goto fail;
          len -= 24;
          pad = (int)((8-len%8)%8);
-         if (memcmp(ck+4, fl_w64_tail, 12) != 0) memset(ck, 0, 4);  /* not a known chunk */
       } else {
          if (fl_inbuf_read(in, ck, 8) != 8) goto fail;
          len = fl_get_le32(ck+4);
          pad = (int)(len&1);
       }
+      if (keep && (k = fl_wav_keep(in, &f, w64, ck, len, pad, &foreign)) != FL_OK) {
+         ret = k;
+         goto fail;
+      }
+      if (w64 && memcmp(ck+4, fl_w64_tail, 12) != 0) memset(ck, 0, 4);  /* not a known chunk */
       if (memcmp(ck, "fmt ", 4) == 0) {
          int format, n = len < 40 ? (int)len : 40;
          if (len < 16) goto fail;
@@ -698,6 +771,7 @@ static int fl_wav_open(fl_inbuf *in, fl_source **out) {
       } else if (rf64 && memcmp(ck, "ds64", 4) == 0 && len >= 28) {
          unsigned char ds[28];
          if (fl_inbuf_read(in, ds, 28) != 28) goto fail;
+         ds64_riff = (fl_i64)FL_MIN(fl_get_le64(ds), (fl_u64)1<<62);
          ds64_data = (fl_i64)FL_MIN(fl_get_le64(ds+8), (fl_u64)1<<62);
          fl_inbuf_skip(in, len-28+pad);
       } else {
@@ -707,6 +781,27 @@ static int fl_wav_open(fl_inbuf *in, fl_source **out) {
    if (C < 1 || C > 255 || f.rate <= 0 || f.rate > FL_MAX_RATE) {
       ret = FL_ERR_UNSUPPORTED;
       goto fail;
+   }
+   if (keep && in->seekable && data_len >= 0) {
+      /* the chunks after the samples, up to the end the header gives */
+      fl_i64 back = fl_inbuf_tell(in), at = back+data_len+(w64 ? (8-data_len%8)%8 : data_len&1);
+      end = w64 ? (fl_i64)FL_MIN(fl_get_le64(hdr+16), (fl_u64)1<<62) : rf64 ? (ds64_riff >= 0 ? 8+ds64_riff : -1) :
+            8+(fl_i64)fl_get_le32(hdr+4);
+      if (end < at) end = -1;  /* a size that streaming writers leave wrong */
+      if ((k = fl_wav_keep_tail(in, &f, w64, at, end, &foreign)) != FL_OK) {
+         ret = k;
+         goto fail;
+      }
+      if (fl_inbuf_seek(in, back) != 0) {
+         ret = FL_ERR_IO;
+         goto fail;
+      }
+   }
+   if (!foreign) {
+      /* only "fmt " and "data": nothing to keep */
+      while (f.nblocks > 0) free(f.blocks[--f.nblocks].data);
+      free(f.blocks);
+      f.blocks = NULL;
    }
    if (f.channel_mask == fl_default_mask(C)) f.channel_mask = 0;
    f.channels = C;
@@ -744,15 +839,96 @@ fail:
 typedef struct {
    fl_sink base;
    fl_out *f;
-   int C, rate, bits, container, ext, is_float, hdr_len, rf64;
+   int C, rate, bits, container, ext, is_float, rf64;
    fl_u32 mask;
    fl_i64 written;
+   fl_u64 hdr_len;
    unsigned char *buf;
    size_t cap;
+   unsigned char *fx;               /* foreign chunks (fl_wav_foreign): before "fmt ", between it and
+                                       "data", after the samples, then the stored "fmt " chunk */
+   size_t npre, nmid, npost, nfmt;  /* nfmt 0: a new "fmt " chunk */
 } fl_wav_sink;
 
+static const unsigned char fl_pcm_guid[16] = {1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71};
+
+/* Header length up to the samples, without the ds64 chunk of RF64. */
+static fl_u64 fl_wav_plain_len(const fl_wav_sink *w) {
+   return 20+(w->nfmt ? w->nfmt : 8+(w->ext ? 40 : 16))+w->npre+w->nmid;
+}
+
 /* Largest data size of a plain RIFF header. */
-static fl_u64 fl_wav_plain_max(const fl_wav_sink *w) { return 0xFFFFFFFFu-28-(w->ext ? 40 : 16); }
+static fl_u64 fl_wav_plain_max(const fl_wav_sink *w) {
+   fl_u64 used = fl_wav_plain_len(w)+w->npost;
+   return used < 0xFFFFFFFFu ? 0xFFFFFFFFu-used : 0;
+}
+
+/* 1 if the stored "fmt " chunk c (n bytes with its header) describes the samples written:
+   then it is written as it was, so a WAV file comes back byte for byte. */
+static int fl_wav_fmt_fits(const fl_wav_sink *w, const unsigned char *c, size_t n) {
+   const unsigned char *p = c+8;
+   fl_u32 len = fl_get_le32(c+4);
+   int tag, bits, valid, bpf = w->container/8*w->C;
+   fl_u32 mask = fl_default_mask(w->C);
+   if (len < 16 || len > n-8) return 0;
+   tag = fl_get_le16(p);
+   bits = valid = fl_get_le16(p+14);
+   if (tag == 0xFFFE) {
+      if (len < 40 || memcmp(p+26, fl_pcm_guid+2, 14) != 0) return 0;
+      if (fl_get_le16(p+18)) valid = fl_get_le16(p+18);
+      mask = fl_get_le32(p+20);
+      tag = fl_get_le16(p+24);
+   }
+   return tag == (w->is_float ? 3 : 1) && fl_get_le16(p+2) == w->C && fl_get_le32(p+4) == (fl_u32)w->rate &&
+          fl_get_le32(p+8) == (fl_u32)bpf*w->rate && fl_get_le16(p+12) == bpf && bits == w->container &&
+          valid == w->bits && mask == (w->ext ? w->mask : fl_default_mask(w->C));
+}
+
+/* Takes the foreign metadata from f->blocks (APPLICATION "riff", see fl_wav_add_chunk). Without
+   a complete layout (header, "fmt ", "data") nothing is written. */
+static int fl_wav_foreign(fl_wav_sink *w, const fl_format *f) {
+   size_t len[3] = {0, 0, 0}, pos[3], nfmt = 0;
+   const unsigned char *fmt = NULL;
+   int pass, i, n, part;
+   for (pass = 0; pass < 2; pass++) {
+      for (i = n = part = 0; i < f->nblocks; i++) {
+         const unsigned char *c = f->blocks[i].data+4;
+         size_t cl = (size_t)f->blocks[i].len-4;
+         if (f->blocks[i].type != 2 || f->blocks[i].len < 4 || memcmp(c-4, "riff", 4) != 0) continue;
+         if (n++ == 0) {
+            if (cl < 12 || (memcmp(c, "RIFF", 4) != 0 && memcmp(c, "RF64", 4) != 0) || memcmp(c+8, "WAVE", 4) != 0) return FL_OK;
+         } else if (cl < 8 || (memcmp(c, "fmt ", 4) == 0 && part != 0) || (memcmp(c, "data", 4) == 0 && part != 1)) {
+            return FL_OK;
+         } else if (memcmp(c, "fmt ", 4) == 0 || memcmp(c, "data", 4) == 0) {
+            if (++part == 1 && pass == 0) {
+               fmt = c;
+               nfmt = cl;
+            }
+         } else if (n == 2 && memcmp(c, "ds64", 4) == 0) {
+            /* the RF64 sizes are written anew */
+         } else if (pass == 0) {
+            len[part] += cl;
+         } else {
+            memcpy(w->fx+pos[part], c, cl);
+            pos[part] += cl;
+         }
+      }
+      if (part != 2) return FL_OK;
+      if (pass == 0) {
+         if (!fl_wav_fmt_fits(w, fmt, nfmt)) nfmt = 0;
+         if (!(w->fx = (unsigned char*)malloc(len[0]+len[1]+len[2]+nfmt+1))) return FL_ERR_ALLOC;
+         pos[0] = 0;
+         pos[1] = len[0];
+         pos[2] = len[0]+len[1];
+         if (nfmt) memcpy(w->fx+pos[2]+len[2], fmt, nfmt);
+      }
+   }
+   w->npre = len[0];
+   w->nmid = len[1];
+   w->npost = len[2];
+   w->nfmt = nfmt;
+   return FL_OK;
+}
 
 static void fl_put_le64(unsigned char *p, fl_u64 v) {
    fl_put_le32(p, (fl_u32)v);
@@ -760,45 +936,48 @@ static void fl_put_le64(unsigned char *p, fl_u64 v) {
 }
 
 static int fl_wav_header(fl_wav_sink *w, fl_u64 data_bytes) {
-   static const unsigned char pcm_guid[16] = {1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71};
-   unsigned char h[68+36], *q = h;
-   int bpf = w->container/8*w->C, fmt = w->ext ? 40 : 16, n = 28+fmt+(w->rf64 ? 36 : 0);
-   fl_u32 db = data_bytes > 0xFFFFFFFFu-n ? 0xFFFFFFFFu-n : (fl_u32)data_bytes;
+   unsigned char h[48], q[48], d[8];
+   int bpf = w->container/8*w->C, fmt = w->ext ? 40 : 16, hl = w->rf64 ? 48 : 12, ok;
+   fl_u64 n = fl_wav_plain_len(w)+(w->rf64 ? 36 : 0), room = n+w->npost < 0xFFFFFFFFu ? 0xFFFFFFFFu-n-w->npost : 0;
+   fl_u32 db = data_bytes > room ? (fl_u32)room : (fl_u32)data_bytes;
    if (w->rf64) {
       /* RF64 with a ds64 chunk; the 32-bit sizes are -1 */
       memcpy(h, "RF64", 4);
       fl_put_le32(h+4, 0xFFFFFFFFu);
       memcpy(h+8, "WAVEds64", 8);
       fl_put_le32(h+16, 28);
-      fl_put_le64(h+20, data_bytes+(data_bytes&1)+n-8);
+      fl_put_le64(h+20, data_bytes+(data_bytes&1)+n-8+w->npost);
       fl_put_le64(h+28, data_bytes);
       fl_put_le64(h+36, bpf ? data_bytes/bpf : 0);
       fl_put_le32(h+44, 0);
-      q = h+36;
       db = 0xFFFFFFFFu;
    } else {
       memcpy(h, "RIFF", 4);
-      fl_put_le32(h+4, db+(db&1)+n-8);  /* with the pad byte after odd data, as flac */
+      fl_put_le32(h+4, (fl_u32)(db+(db&1)+n-8+w->npost));  /* with the pad byte after odd data, as flac */
       memcpy(h+8, "WAVE", 4);
    }
-   memcpy(q+12, "fmt ", 4);
-   fl_put_le32(q+16, fmt);
-   fl_put_le16(q+20, w->ext ? 0xFFFE : w->is_float ? 3 : 1);
-   fl_put_le16(q+22, w->C);
-   fl_put_le32(q+24, w->rate);
-   fl_put_le32(q+28, (fl_u32)bpf*w->rate);
-   fl_put_le16(q+32, bpf);
-   fl_put_le16(q+34, w->container);
+   memcpy(q, "fmt ", 4);
+   fl_put_le32(q+4, fmt);
+   fl_put_le16(q+8, w->ext ? 0xFFFE : w->is_float ? 3 : 1);
+   fl_put_le16(q+10, w->C);
+   fl_put_le32(q+12, w->rate);
+   fl_put_le32(q+16, (fl_u32)bpf*w->rate);
+   fl_put_le16(q+20, bpf);
+   fl_put_le16(q+22, w->container);
    if (w->ext) {
-      fl_put_le16(q+36, 22);
-      fl_put_le16(q+38, w->bits);
-      fl_put_le32(q+40, w->mask);
-      memcpy(q+44, pcm_guid, 16);
+      fl_put_le16(q+24, 22);
+      fl_put_le16(q+26, w->bits);
+      fl_put_le32(q+28, w->mask);
+      memcpy(q+32, fl_pcm_guid, 16);
    }
-   memcpy(h+n-8, "data", 4);
-   fl_put_le32(h+n-4, db);
+   memcpy(d, "data", 4);
+   fl_put_le32(d+4, db);
    w->hdr_len = n;
-   return fl_out_write(w->f, h, n) == (size_t)n ? FL_OK : FL_ERR_IO;
+   ok = fl_out_write(w->f, h, hl) == (size_t)hl && fl_out_write(w->f, w->fx, w->npre) == w->npre;
+   if (w->nfmt) ok = ok && fl_out_write(w->f, w->fx+w->npre+w->nmid+w->npost, w->nfmt) == w->nfmt;
+   else ok = ok && fl_out_write(w->f, q, 8+fmt) == (size_t)(8+fmt);
+   ok = ok && fl_out_write(w->f, w->fx+w->npre, w->nmid) == w->nmid && fl_out_write(w->f, d, 8) == 8;
+   return ok ? FL_OK : FL_ERR_IO;
 }
 
 /* Moves everything after a plain header 36 bytes on, for an RF64 header (data that was
@@ -832,17 +1011,14 @@ static fl_u64 fl_wav_start_size(fl_wav_sink *w, const fl_format *f) {
 static int fl_wav_start(fl_sink *s, const fl_format *f) {
    fl_wav_sink *w = (fl_wav_sink*)s;
    static const fl_u32 opus_masks[8] = {4, 3, 7, 0x33, 0x37, 0x3F, 0x70F, 0x63F};
+   int ret;
    w->C = f->channels;
    w->rate = f->rate;
    w->bits = f->bits;
+   w->container = f->is_float ? 32 : (f->bits+7)/8*8;
    if (f->is_float) {
-      w->container = 32;
       w->is_float = 1;
-      if (fl_exact_frames(f) >= 0) w->rf64 = (fl_u64)fl_exact_frames(f)*w->C*4 > fl_wav_plain_max(w);
-      return fl_wav_header(w, fl_wav_start_size(w, f));
-   }
-   w->container = (f->bits+7)/8*8;
-   if (f->opus_family >= 0) {
+   } else if (f->opus_family >= 0) {
       /* opusdec's header for 16 bits; above 16 bits always extensible */
       int surround = f->opus_family == 1 && w->C >= 3 && w->C <= 8;
       w->ext = surround || w->bits > 16;
@@ -851,6 +1027,7 @@ static int fl_wav_start(fl_sink *s, const fl_format *f) {
       w->ext = w->C > 2 || w->bits > 16 || w->bits != w->container;
       w->mask = f->channel_mask ? f->channel_mask : fl_default_mask(w->C);
    }
+   if ((ret = fl_wav_foreign(w, f)) != FL_OK) return ret;
    if (fl_exact_frames(f) >= 0) w->rf64 = (fl_u64)fl_exact_frames(f)*w->C*(w->container/8) > fl_wav_plain_max(w);
    return fl_wav_header(w, fl_wav_start_size(w, f));
 }
@@ -898,9 +1075,10 @@ static int fl_wav_finish(fl_sink *s) {
    fl_u64 data = (fl_u64)w->written*w->C*(w->container/8);
    int ret = FL_OK;
    if (data&1) ret = fl_out_write(w->f, "", 1) == 1 ? FL_OK : FL_ERR_IO;
+   if (ret == FL_OK && fl_out_write(w->f, w->fx+w->npre+w->nmid, w->npost) != w->npost) ret = FL_ERR_IO;
    if (w->f->seekable) {  /* stdout keeps the header from start() */
       if (ret == FL_OK && !w->rf64 && data > fl_wav_plain_max(w)) {
-         ret = fl_wav_make_room(w, w->hdr_len+data+(data&1));
+         ret = fl_wav_make_room(w, w->hdr_len+data+(data&1)+w->npost);
          w->rf64 = 1;
       }
       if (ret == FL_OK) ret = fl_out_seek(w->f, 0) == 0 ? fl_wav_header(w, data) : FL_ERR_IO;
@@ -914,6 +1092,7 @@ static void fl_wav_destroy(fl_sink *s) {
    fl_wav_sink *w = (fl_wav_sink*)s;
    fl_out_close(w->f);
    free(w->buf);
+   free(w->fx);
    free(w);
 }
 

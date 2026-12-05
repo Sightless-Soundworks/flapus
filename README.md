@@ -140,6 +140,10 @@ as with stdin). Decoding shows only the percentage and ends with `done`.
 - `--remove-tags` leaves the input's tags and pictures out of FLAC and Opus output,
   also the ReplayGain tags (so Opus output gets no gain from them). The tags flapus
   writes itself (the Opus encoder tags, a WAV channel mask) stay.
+- `--discard-foreign-metadata` leaves out the foreign metadata: the chunks of a WAV file
+  other than `fmt ` and `data` (such as `LIST`, `bext`, `cue ` or `id3 `). By default they
+  are kept, the opposite of flac, where `--keep-foreign-metadata` keeps them. See "Foreign
+  metadata" below.
 - `--no-timestamp` leaves the output's times alone. By default the output gets the
   input's modification and access times, as with `flac`, and from FLAC to FLAC or Opus
   to Opus also its creation time (on Windows and macOS; Linux cannot set it).
@@ -290,6 +294,8 @@ opt.bitrate = 64000;                /* used for Opus output */
 int err = fl_convert_file("in.flac", "out.opus", &opt);
 ```
 
+`opt.discard_foreign` (leave out foreign metadata) is explained in `src/api.h`.
+
 Audio in memory (any input format, WAV/FLAC/Opus output):
 
 ```c
@@ -403,6 +409,7 @@ and writes its messages to a console as UTF-16, so names such as `æøå.flac` s
   - A FLAC metadata block holds at most 16 MB: tags or a picture that do not fit stop
     the conversion with an error (`FL_ERR_TOO_LARGE`) instead of being dropped.
     `--remove-tags` leaves them out.
+- Foreign metadata (see below) is kept in `APPLICATION` blocks.
 
 **Opus output**
 
@@ -422,6 +429,24 @@ and writes its messages to a console as UTF-16, so names such as `æøå.flac` s
 - Above 4 GB of samples the file is RF64 (EBU Tech 3306), which ffmpeg, Audacity and
   most editors read. When the length is not known in advance (a WAV stream on stdin), the
   header becomes RF64 at the end if needed.
+
+**Foreign metadata**
+
+The chunks of a WAV file besides `fmt ` and `data` are kept by default, so that
+WAV → FLAC → WAV gives back the same file, byte for byte:
+
+- In FLAC they are stored as flac `--keep-foreign-metadata` stores them: one `APPLICATION`
+  block `riff` per chunk in file order (Wave64: `w64 `), so `flac -d --keep-foreign-metadata`
+  can restore them as well, and flapus restores the ones that flac stored.
+- A WAV file with only `fmt ` and `data` (and `ds64`) gets no such blocks.
+- WAV output (from WAV or FLAC) gets the chunks back in their places, and the original
+  `fmt ` chunk when it still describes the samples (otherwise flapus writes its own, for
+  example after `--bits`). Wave64 and AIFF blocks stay in FLAC only.
+- Chunks after the samples are read only from a file, not from stdin.
+- Opus output cannot hold them. `--discard-foreign-metadata` leaves them out everywhere,
+  also from FLAC to FLAC.
+- A chunk above 16 MB does not fit in a FLAC block and stops the conversion
+  (`FL_ERR_TOO_LARGE`), as with flac.
 
 **Not supported**
 

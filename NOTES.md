@@ -42,6 +42,12 @@ exe holds these magic strings in its data; the bytes before the stream are skipp
   the first pass (granule and offset of every page that ends a packet group), restarting
   80 ms early with a new decoder and a resampler that starts on a whole output sample.
 - **Sinks**: WAV, FLAC and Opus, plus a memory sink for `fl_read_audio`.
+- **Metadata**: `fl_run_source` gives the sink the source's tags and blocks
+  (`fl_sink_meta`). Foreign metadata travels as APPLICATION
+  blocks in `fl_format.blocks`, in flac's layout: the WAV source adds one block per chunk
+  (`fl_wav_keep`; the chunks after the samples by seeking past them), the FLAC sink writes
+  them like any kept block, and the WAV sink puts the "riff" chunks back around its own
+  header (`fl_wav_foreign`).
 
 The Opus sink handles every source the same way:
 
@@ -297,7 +303,8 @@ Speed and output:
 ### File layout
 
 - Metadata blocks: STREAMINFO (patched at the end with sizes, total and MD5), SEEKTABLE,
-  VORBIS_COMMENT if there are tags, PICTURE, kept APPLICATION/CUESHEET blocks, PADDING.
+  VORBIS_COMMENT if there are tags, PICTURE, kept APPLICATION/CUESHEET blocks (foreign
+  metadata among them), PADDING.
 - The seek table needs the length in advance and a seekable output. It has one
   placeholder per 10 s; when a frame is written that holds the next target, it becomes a
   seek point. Targets that fall into an earlier point's frame stay placeholders.

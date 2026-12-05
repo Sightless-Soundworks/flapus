@@ -82,7 +82,7 @@ extern "C" {
 #define FL_ERR_CHECKSUM -6  /* decoded FLAC audio does not match the MD5 in its header */
 #define FL_ERR_INTERNAL -7  /* encoder self-check failed (please report) */
 #define FL_ERR_NOT_SUBSET -8  /* FLAC bit depth or rate outside the subset (needs flac_lax) */
-#define FL_ERR_TOO_LARGE -9  /* tags or a picture too large for a FLAC metadata block (16 MB) */
+#define FL_ERR_TOO_LARGE -9  /* tags, a picture or a WAV chunk too large for a FLAC metadata block (16 MB) */
 
 /* Short English description of FL_OK or an FL_ERR_* code ("unknown error" for other values). */
 FLDEF const char *fl_error_text(int err);
@@ -129,6 +129,10 @@ typedef struct {
                           PADDING block), 0 (default) = none */
    int remove_tags;    /* FLAC and Opus output: 1 = leave out the input's tags and pictures (also
                           ReplayGain), 0 (default) = keep them */
+   int discard_foreign; /* 1 = leave out foreign metadata, 0 (default) = keep it: the chunks of a
+                          WAV file besides "fmt " and "data", stored in FLAC output as APPLICATION
+                          blocks "riff" (Wave64: "w64 ") as flac --keep-foreign-metadata does, and
+                          written back into WAV output */
    long long serialno; /* Ogg serial number of Opus output, 0..4294967295; -1 (default) = random */
    int keep_time;      /* fl_convert_file: 1 = the output gets the input's modification time, and
                           from FLAC to FLAC or Opus to Opus also its creation time; 0 (default) = not */
