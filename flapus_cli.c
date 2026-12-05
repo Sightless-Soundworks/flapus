@@ -288,24 +288,6 @@ static int get_num(const char *opt, const char *s, double lo, double hi, double 
    return 1;
 }
 
-/* 1 if s (n bytes) is valid UTF-8. */
-static int is_utf8(const unsigned char *s, size_t n) {
-   size_t i = 0, k;
-   while (i < n) {
-      unsigned c = s[i], more = c < 0x80 ? 0 : c >= 0xC2 && c < 0xE0 ? 1 : c >= 0xE0 && c < 0xF0 ? 2 : c >= 0xF0 && c < 0xF5 ? 3 : 4;
-      fl_u32 v = c&(0x3F>>more);
-      if (more == 4 || i+more >= n+(more == 0)) return 0;
-      for (k = 1; k <= more; k++) {
-         if ((s[i+k]&0xC0) != 0x80) return 0;
-         v = v<<6|(s[i+k]&0x3F);
-      }
-      /* overlong, surrogate or above U+10FFFF */
-      if ((more == 2 && (v < 0x800 || (v >= 0xD800 && v < 0xE000))) || (more == 3 && (v < 0x10000 || v > 0x10FFFF))) return 0;
-      i += more+1;
-   }
-   return 1;
-}
-
 /* s (n bytes, no zero byte) as a new UTF-8 string: unchanged if it is UTF-8 (without a
    byte order mark), else from the ANSI code page (Windows) or Latin-1. NULL if out of memory. */
 static char *to_utf8(const char *s, size_t n) {
@@ -314,7 +296,7 @@ static char *to_utf8(const char *s, size_t n) {
       s += 3;
       n -= 3;
    }
-   if (is_utf8((const unsigned char*)s, n)) {
+   if (fl_is_utf8((const unsigned char*)s, n)) {
       if ((u = (char*)malloc(n+1))) {
          memcpy(u, s, n);
          u[n] = 0;
@@ -420,66 +402,6 @@ static char *tag_from_file(const char *v) {
    return t;
 }
 
-static fl_u32 get_be32(const unsigned char *p) { return (fl_u32)p[0]<<24|(fl_u32)p[1]<<16|(fl_u32)p[2]<<8|p[3]; }
-static void put_be32(unsigned char *p, fl_u32 v) { p[0] = (unsigned char)(v>>24); p[1] = (unsigned char)(v>>16); p[2] = (unsigned char)(v>>8); p[3] = (unsigned char)v; }
-
-/* Width, height, depth and colors of a PNG, JPEG or GIF picture, as flac reads them.
-   Returns 0 if they cannot be read. */
-static int picture_size(const char *mime, const unsigned char *p, size_t n, fl_u32 *dim) {
-   size_t i;
-   if (strcmp(mime, "image/png") == 0) {
-      int palette = 0;
-      for (i = 8; n >= 8 && i+12 < n; ) {
-         fl_u32 len = get_be32(p+i);
-         if (len > n-i-12) return 0;
-         if (memcmp(p+i+4, "IHDR", 4) == 0 && len == 13) {
-            static const int samples[7] = {1, 0, 3, 0, 2, 0, 4};
-            dim[0] = get_be32(p+i+8);
-            dim[1] = get_be32(p+i+12);
-            if (p[i+17] == 3) {
-               /* palette: 8 bits per sample, colors from PLTE */
-               dim[2] = 24;
-               palette = 1;
-            } else {
-               dim[2] = p[i+17] < 7 ? p[i+16]*samples[p[i+17]] : 0;
-               dim[3] = 0;
-               return 1;
-            }
-         } else if (palette && memcmp(p+i+4, "PLTE", 4) == 0) {
-            dim[3] = len/3;
-            return 1;
-         }
-         i += 12+len;
-      }
-   } else if (strcmp(mime, "image/jpeg") == 0) {
-      for (i = 2; n >= 2 && i < n; ) {
-         size_t len;
-         while (i < n && p[i] != 0xFF) i++;
-         while (i < n && p[i] == 0xFF) i++;
-         if (i+2 >= n || p[i] == 0xDA || p[i] == 0xD9) return 0;
-         len = (size_t)p[i+1]<<8|p[i+2];
-         if (memchr("\xC0\xC1\xC2\xC3\xC5\xC6\xC7\xC9\xCA\xCB\xCD\xCE\xCF", p[i], 13)) {
-            /* start of frame */
-            if (len < 8 || len > n-i-1) return 0;
-            dim[0] = (fl_u32)p[i+6]<<8|p[i+7];
-            dim[1] = (fl_u32)p[i+4]<<8|p[i+5];
-            dim[2] = (fl_u32)p[i+3]*p[i+8];
-            dim[3] = 0;
-            return 1;
-         }
-         if (len < 2 || len > n-i-1) return 0;
-         i += 1+len;
-      }
-   } else if (strcmp(mime, "image/gif") == 0 && n >= 14) {
-      dim[0] = p[6]|p[7]<<8;
-      dim[1] = p[8]|p[9]<<8;
-      dim[2] = 24;
-      dim[3] = 1u<<((p[10]&7)+1);
-      return 1;
-   }
-   return 0;
-}
-
 /* --picture SPEC, as with flac: FILE, or TYPE|MIME|DESCRIPTION|WIDTHxHEIGHTxDEPTH[/COLORS]|FILE
    (MIME "-->": FILE is a URL). Returns the METADATA_BLOCK_PICTURE tag, or NULL after an
    error message. */
@@ -549,7 +471,7 @@ static char *picture_tag(const char *spec) {
    }
    memcpy(mbuf, mime, mlen);
    mbuf[mlen] = 0;
-   if ((!dim[0] || !dim[1] || !dim[2]) && (strcmp(mbuf, "-->") == 0 || !picture_size(mbuf, data, n, dim))) {
+   if ((!dim[0] || !dim[1] || !dim[2]) && (strcmp(mbuf, "-->") == 0 || !fl_picture_size(mbuf, data, n, dim))) {
       eprintf("Error: cannot read the size of the picture %s; give it in --picture\n", f[k]);
       goto done;
    }
@@ -566,15 +488,15 @@ static char *picture_tag(const char *spec) {
          goto done;
       }
       if (!(q = blk = (unsigned char*)malloc(len))) goto oom;
-      put_be32(q, type);
-      put_be32(q+4, (fl_u32)mlen);
+      fl_put_be32(q, type);
+      fl_put_be32(q+4, (fl_u32)mlen);
       memcpy(q+8, mbuf, mlen);
       q += 8+mlen;
-      put_be32(q, (fl_u32)dlen);
+      fl_put_be32(q, (fl_u32)dlen);
       if (dlen) memcpy(q+4, f[2], dlen);
       q += 4+dlen;
-      for (i = 0; i < 4; i++) put_be32(q+4*i, dim[i]);
-      put_be32(q+16, (fl_u32)n);
+      for (i = 0; i < 4; i++) fl_put_be32(q+4*i, dim[i]);
+      fl_put_be32(q+16, (fl_u32)n);
       memcpy(q+20, data, n);
       if (!(b64 = fl_base64_encode(blk, (int)len)) || !(t = (char*)malloc(strlen(b64)+24))) goto oom;
       strcpy(t, "METADATA_BLOCK_PICTURE=");

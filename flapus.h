@@ -745,6 +745,90 @@ static long fl_make_dirs(const char *path, size_t *bad) {
    return r;
 }
 
+static fl_u32 fl_get_be32(const unsigned char *p) { return (fl_u32)p[0]<<24|(fl_u32)p[1]<<16|(fl_u32)p[2]<<8|p[3]; }
+
+static void fl_put_be32(unsigned char *p, fl_u32 v) {
+   p[0] = (unsigned char)(v>>24);
+   p[1] = (unsigned char)(v>>16);
+   p[2] = (unsigned char)(v>>8);
+   p[3] = (unsigned char)v;
+}
+
+/* 1 if s (n bytes) is valid UTF-8. */
+static int fl_is_utf8(const unsigned char *s, size_t n) {
+   size_t i = 0, k;
+   while (i < n) {
+      unsigned c = s[i], more = c < 0x80 ? 0 : c >= 0xC2 && c < 0xE0 ? 1 : c >= 0xE0 && c < 0xF0 ? 2 : c >= 0xF0 && c < 0xF5 ? 3 : 4;
+      fl_u32 v = c&(0x3F>>more);
+      if (more == 4 || i+more >= n+(more == 0)) return 0;
+      for (k = 1; k <= more; k++) {
+         if ((s[i+k]&0xC0) != 0x80) return 0;
+         v = v<<6|(s[i+k]&0x3F);
+      }
+      /* overlong, surrogate or above U+10FFFF */
+      if ((more == 2 && (v < 0x800 || (v >= 0xD800 && v < 0xE000))) || (more == 3 && (v < 0x10000 || v > 0x10FFFF))) return 0;
+      i += more+1;
+   }
+   return 1;
+}
+
+/* Width, height, depth and colors of a PNG, JPEG or GIF picture, as flac reads them.
+   Returns 0 if they cannot be read. */
+static int fl_picture_size(const char *mime, const unsigned char *p, size_t n, fl_u32 *dim) {
+   size_t i;
+   if (strcmp(mime, "image/png") == 0) {
+      int palette = 0;
+      for (i = 8; n >= 8 && i+12 < n; ) {
+         fl_u32 len = fl_get_be32(p+i);
+         if (len > n-i-12) return 0;
+         if (memcmp(p+i+4, "IHDR", 4) == 0 && len == 13) {
+            static const int samples[7] = {1, 0, 3, 0, 2, 0, 4};
+            dim[0] = fl_get_be32(p+i+8);
+            dim[1] = fl_get_be32(p+i+12);
+            if (p[i+17] == 3) {
+               /* palette: 8 bits per sample, colors from PLTE */
+               dim[2] = 24;
+               palette = 1;
+            } else {
+               dim[2] = p[i+17] < 7 ? p[i+16]*samples[p[i+17]] : 0;
+               dim[3] = 0;
+               return 1;
+            }
+         } else if (palette && memcmp(p+i+4, "PLTE", 4) == 0) {
+            dim[3] = len/3;
+            return 1;
+         }
+         i += 12+len;
+      }
+   } else if (strcmp(mime, "image/jpeg") == 0) {
+      for (i = 2; n >= 2 && i < n; ) {
+         size_t len;
+         while (i < n && p[i] != 0xFF) i++;
+         while (i < n && p[i] == 0xFF) i++;
+         if (i+2 >= n || p[i] == 0xDA || p[i] == 0xD9) return 0;
+         len = (size_t)p[i+1]<<8|p[i+2];
+         if (memchr("\xC0\xC1\xC2\xC3\xC5\xC6\xC7\xC9\xCA\xCB\xCD\xCE\xCF", p[i], 13)) {
+            /* start of frame */
+            if (len < 8 || len > n-i-1) return 0;
+            dim[0] = (fl_u32)p[i+6]<<8|p[i+7];
+            dim[1] = (fl_u32)p[i+4]<<8|p[i+5];
+            dim[2] = (fl_u32)p[i+3]*p[i+8];
+            dim[3] = 0;
+            return 1;
+         }
+         if (len < 2 || len > n-i-1) return 0;
+         i += 1+len;
+      }
+   } else if (strcmp(mime, "image/gif") == 0 && n >= 14) {
+      dim[0] = p[6]|p[7]<<8;
+      dim[1] = p[8]|p[9]<<8;
+      dim[2] = 24;
+      dim[3] = 1u<<((p[10]&7)+1);
+      return 1;
+   }
+   return 0;
+}
+
 /* Number of bits needed to represent x (0 for x==0). */
 static int fl_ilog(fl_u32 x) {
    int r = 0;
@@ -34283,6 +34367,322 @@ static void fl_wav_close(fl_source *s) {
    free(w);
 }
 
+/* ---- Tags of WAV input: LIST/INFO and ID3v2 chunks ---- */
+
+static char *fl_put_utf8(char *o, fl_u32 c) {
+   if (c < 0x80) {
+      *o++ = (char)c;
+   } else if (c < 0x800) {
+      *o++ = (char)(0xC0|c>>6);
+      *o++ = (char)(0x80|(c&0x3F));
+   } else if (c < 0x10000) {
+      *o++ = (char)(0xE0|c>>12);
+      *o++ = (char)(0x80|(c>>6&0x3F));
+      *o++ = (char)(0x80|(c&0x3F));
+   } else {
+      *o++ = (char)(0xF0|c>>18);
+      *o++ = (char)(0x80|(c>>12&0x3F));
+      *o++ = (char)(0x80|(c>>6&0x3F));
+      *o++ = (char)(0x80|(c&0x3F));
+   }
+   return o;
+}
+
+/* Text p (n bytes, up to a zero character) in encoding enc as a new UTF-8 string:
+   0 ISO-8859-1, 1 UTF-16 (byte order from the BOM, else little-endian), 2 UTF-16BE, 3 UTF-8
+   (if it is not valid: Windows-1252). *used: the bytes read, with the zero. NULL if out of
+   memory. */
+static char *fl_text_utf8(const unsigned char *p, size_t n, int enc, size_t *used) {
+   static const fl_u16 cp1252[32] = {0x20AC, 0x81, 0x201A, 0x192, 0x201E, 0x2026, 0x2020, 0x2021, 0x2C6, 0x2030, 0x160,
+                                     0x2039, 0x152, 0x8D, 0x17D, 0x8F, 0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022,
+                                     0x2013, 0x2014, 0x2DC, 0x2122, 0x161, 0x203A, 0x153, 0x9D, 0x17E, 0x178};
+   char *u = (char*)malloc(3*n+1), *o = u;
+   size_t i = 0, z;
+   int be = enc == 2;
+   if (!u) return NULL;
+   if (enc == 1 || enc == 2) {
+      if (enc == 1 && n >= 2 && ((p[0] == 0xFF && p[1] == 0xFE) || (p[0] == 0xFE && p[1] == 0xFF))) {
+         be = p[0] == 0xFE;
+         i = 2;
+      }
+      for (; i+1 < n; i += 2) {
+         fl_u32 c = be ? (fl_u32)p[i]<<8|p[i+1] : (fl_u32)p[i+1]<<8|p[i], d;
+         if (c == 0) {
+            i += 2;
+            break;
+         }
+         if (c >= 0xD800 && c < 0xE000) {
+            d = i+3 < n ? (be ? (fl_u32)p[i+2]<<8|p[i+3] : (fl_u32)p[i+3]<<8|p[i+2]) : 0;
+            if (c < 0xDC00 && d >= 0xDC00 && d < 0xE000) {
+               c = 0x10000+((c-0xD800)<<10)+(d-0xDC00);
+               i += 2;
+            } else {
+               c = 0xFFFD;  /* an unpaired surrogate */
+            }
+         }
+         o = fl_put_utf8(o, c);
+      }
+      *used = FL_MIN(i, n);
+   } else {
+      for (z = 0; z < n && p[z]; z++);
+      if (enc == 3 && fl_is_utf8(p, z)) {
+         memcpy(o, p, z);
+         o += z;
+      } else {
+         for (i = 0; i < z; i++) o = fl_put_utf8(o, enc == 3 && p[i] >= 0x80 && p[i] < 0xA0 ? cp1252[p[i]-0x80] : p[i]);
+      }
+      *used = z < n ? z+1 : n;
+   }
+   *o = 0;
+   return u;
+}
+
+/* Adds the tag NAME=v unless v is empty (without trailing spaces) or the tag is there. */
+static int fl_add_tag_value(fl_format *f, const char *name, const char *v) {
+   size_t nl = strlen(name), vl = strlen(v);
+   char *t;
+   int i, ret = 0;
+   while (vl > 0 && v[vl-1] == ' ') vl--;
+   if (!vl) return 0;
+   if (!(t = (char*)malloc(nl+vl+2))) return -1;
+   memcpy(t, name, nl);
+   t[nl] = '=';
+   memcpy(t+nl+1, v, vl);
+   t[nl+1+vl] = 0;
+   for (i = 0; i < f->ntags && strcmp(f->tags[i], t) != 0; i++);
+   if (i == f->ntags) ret = fl_format_add_tag(f, t, (int)(nl+1+vl));
+   free(t);
+   return ret;
+}
+
+/* Adds NAME=v; with total, "3/12" gives NAME=3 and total=12. */
+static int fl_add_count_tag(fl_format *f, const char *name, const char *total, char *v) {
+   char *t = total ? strchr(v, '/') : NULL;
+   int r;
+   if (t) *t++ = 0;
+   r = fl_add_tag_value(f, name, v);
+   if (r == 0 && t) r = fl_add_tag_value(f, total, t);
+   return r;
+}
+
+/* The INFO list p (n bytes after "INFO"), with the names ffmpeg maps. */
+static int fl_info_tags(fl_format *f, const unsigned char *p, size_t n) {
+   static const char *const map[][2] = {{"INAM", "TITLE"}, {"IART", "ARTIST"}, {"IPRD", "ALBUM"}, {"ICRD", "DATE"},
+                                        {"IGNR", "GENRE"}, {"ICMT", "COMMENT"}, {"ITRK", "TRACKNUMBER"},
+                                        {"IPRT", "TRACKNUMBER"}, {"ICOP", "COPYRIGHT"}, {"ILNG", "LANGUAGE"}};
+   size_t i = 0, k, used;
+   while (i+8 <= n) {
+      fl_u32 len = fl_get_le32(p+i+4);
+      if (len > n-i-8) len = (fl_u32)(n-i-8);
+      for (k = 0; k < sizeof(map)/sizeof(map[0]); k++)
+         if (memcmp(p+i, map[k][0], 4) == 0) {
+            char *v = fl_text_utf8(p+i+8, len, 3, &used);
+            int r = v ? fl_add_count_tag(f, map[k][1], strcmp(map[k][1], "TRACKNUMBER") == 0 ? "TOTALTRACKS" : NULL, v) : -1;
+            free(v);
+            if (r < 0) return FL_ERR_ALLOC;
+            break;
+         }
+      i += 8+(size_t)len+(len&1);
+   }
+   return FL_OK;
+}
+
+static size_t fl_synchsafe(const unsigned char *p) { return (size_t)(p[0]&127)<<21|(p[1]&127)<<14|(p[2]&127)<<7|(p[3]&127); }
+
+/* Undoes the ID3 unsynchronisation (FF 00 -> FF) of p in place; returns the new length. */
+static size_t fl_id3_unsync(unsigned char *p, size_t n) {
+   size_t i, k = 0;
+   for (i = 0; i < n; i++) {
+      p[k++] = p[i];
+      if (p[i] == 0xFF && i+1 < n && p[i+1] == 0) i++;
+   }
+   return k;
+}
+
+/* Adds a picture as METADATA_BLOCK_PICTURE (a base64 FLAC picture block); the size is read
+   from PNG, JPEG and GIF data, else 0, and the MIME type from the data if it is missing. */
+static int fl_add_picture_tag(fl_format *f, fl_u32 type, const char *mime, const char *desc, const unsigned char *data, size_t n) {
+   size_t ml, dl = strlen(desc), len;
+   fl_u32 dim[4] = {0, 0, 0, 0};
+   unsigned char *b, *q;
+   char *b64, *t;
+   int i, ret = -1;
+   if (!*mime || strcmp(mime, "image/jpg") == 0)
+      mime = n >= 8 && memcmp(data, "\x89PNG\r\n\x1a\n", 8) == 0 ? "image/png" :
+             n >= 6 && memcmp(data, "GIF8", 4) == 0 ? "image/gif" : "image/jpeg";
+   ml = strlen(mime);
+   len = 32+ml+dl+n;
+   fl_picture_size(mime, data, n, dim);
+   if (!(q = b = (unsigned char*)malloc(len))) return -1;
+   fl_put_be32(q, type);
+   fl_put_be32(q+4, (fl_u32)ml);
+   memcpy(q+8, mime, ml);
+   q += 8+ml;
+   fl_put_be32(q, (fl_u32)dl);
+   memcpy(q+4, desc, dl);
+   q += 4+dl;
+   for (i = 0; i < 4; i++) fl_put_be32(q+4*i, dim[i]);
+   fl_put_be32(q+16, (fl_u32)n);
+   memcpy(q+20, data, n);
+   if ((b64 = fl_base64_encode(b, (int)len)) && (t = (char*)malloc(strlen(b64)+24))) {
+      strcpy(t, "METADATA_BLOCK_PICTURE=");
+      strcat(t, b64);
+      ret = fl_format_add_tag(f, t, (int)strlen(t));
+      free(t);
+   }
+   free(b64);
+   free(b);
+   return ret;
+}
+
+/* One ID3v2 frame id (data d, n bytes) as tags, with the names Picard maps to Vorbis comments;
+   "3/12" in TRCK and TPOS also gives TOTALTRACKS and TOTALDISCS. */
+static int fl_id3_frame(fl_format *f, const unsigned char *id, const unsigned char *d, size_t n) {
+   static const char *const map[][2] = {{"TIT2", "TITLE"}, {"TPE1", "ARTIST"}, {"TPE2", "ALBUMARTIST"}, {"TALB", "ALBUM"},
+                                        {"TYER", "DATE"}, {"TDRC", "DATE"}, {"TCON", "GENRE"}, {"TRCK", "TRACKNUMBER"},
+                                        {"TPOS", "DISCNUMBER"}, {"TCOM", "COMPOSER"}, {"TPE3", "CONDUCTOR"},
+                                        {"TPE4", "REMIXER"}, {"TEXT", "LYRICIST"}, {"TPUB", "LABEL"}, {"TSRC", "ISRC"},
+                                        {"TCOP", "COPYRIGHT"}, {"TBPM", "BPM"}, {"TLAN", "LANGUAGE"}, {"TIT1", "GROUPING"},
+                                        {"TIT3", "SUBTITLE"}, {"TENC", "ENCODEDBY"}, {"TMED", "MEDIA"},
+                                        {"TSOP", "ARTISTSORT"}, {"TSOA", "ALBUMSORT"}, {"TSOT", "TITLESORT"},
+                                        {"TSO2", "ALBUMARTISTSORT"}};
+   const char *name = NULL;
+   char *v = NULL, *desc = NULL, *s;
+   size_t k, used, pos = 1;
+   int enc = d[0], r = 0;
+   if (enc > 3) return 0;
+   for (k = 0; k < sizeof(map)/sizeof(map[0]) && !name; k++)
+      if (memcmp(id, map[k][0], 4) == 0) name = map[k][1];
+   if (name) {
+      /* ID3v2.4 separates several values with zero characters */
+      while (pos < n && r == 0) {
+         if (!(v = fl_text_utf8(d+pos, n-pos, enc, &used))) return -1;
+         pos += used ? used : n;
+         s = v;
+         if (memcmp(id, "TCON", 4) == 0 && *s == '(' && (s = strchr(v, ')')) && s[1]) s++;  /* "(17)Rock": the name */
+         else s = v;
+         r = fl_add_count_tag(f, name, memcmp(id, "TRCK", 4) == 0 ? "TOTALTRACKS" : memcmp(id, "TPOS", 4) == 0 ? "TOTALDISCS" : NULL, s);
+         free(v);
+      }
+      return r;
+   }
+   if (memcmp(id, "TXXX", 4) == 0) {
+      /* the description is the name */
+      if (!(desc = fl_text_utf8(d+1, n-1, enc, &used))) return -1;
+      pos = 1+used;
+      for (s = desc; *s; s++) {
+         if (*s >= 'a' && *s <= 'z') *s -= 32;
+         if (*s < 0x20 || *s > 0x7D || *s == '=') break;
+      }
+      while (!*s && s > desc && pos < n && r == 0) {
+         if (!(v = fl_text_utf8(d+pos, n-pos, enc, &used))) r = -1;
+         else r = fl_add_tag_value(f, desc, v);
+         pos += used ? used : n;
+         free(v);
+      }
+   } else if ((memcmp(id, "COMM", 4) == 0 || memcmp(id, "USLT", 4) == 0) && n > 4) {
+      /* language, description, text: only comments without a description (not iTunNORM) */
+      if (!(desc = fl_text_utf8(d+4, n-4, enc, &used))) return -1;
+      if ((id[0] == 'U' || !*desc) && 4+used < n) {
+         if (!(v = fl_text_utf8(d+4+used, n-4-used, enc, &used))) r = -1;
+         else r = fl_add_tag_value(f, id[0] == 'U' ? "LYRICS" : "COMMENT", v);
+         free(v);
+      }
+   } else if (memcmp(id, "APIC", 4) == 0) {
+      /* MIME type (ISO-8859-1), picture type, description, data */
+      char *mime;
+      if (!(mime = fl_text_utf8(d+1, n-1, 0, &used))) return -1;
+      pos = 1+used;
+      if (pos < n && strcmp(mime, "-->") != 0) {
+         int type = d[pos++];
+         if ((desc = fl_text_utf8(d+pos, n-pos, enc, &used))) r = fl_add_picture_tag(f, (fl_u32)type, mime, desc, d+pos+used, n-pos-used);
+         else r = -1;
+      }
+      free(mime);
+   }
+   free(desc);
+   return r;
+}
+
+/* The ID3v2.3 or 2.4 tag p (n bytes) as tags; others and damaged frames are left out. */
+static int fl_id3_tags(fl_format *f, const unsigned char *p, size_t n) {
+   unsigned char *b;
+   size_t size, i = 0;
+   int ver, flags, ret = FL_OK;
+   if (n < 10 || memcmp(p, "ID3", 3) != 0 || p[3] < 3 || p[3] > 4) return FL_OK;
+   ver = p[3];
+   flags = p[5];
+   size = FL_MIN(fl_synchsafe(p+6), n-10);
+   if (!(b = (unsigned char*)malloc(size+1))) return FL_ERR_ALLOC;
+   memcpy(b, p+10, size);
+   if (ver == 3 && (flags&0x80)) size = fl_id3_unsync(b, size);
+   if ((flags&0x40) && size >= 4) i = ver == 3 ? 4+(size_t)fl_get_be32(b) : fl_synchsafe(b);  /* the extended header */
+   while (ret == FL_OK && i+10 <= size && i+10 > i) {
+      unsigned char *id = b+i, *d = b+i+10;
+      size_t len = ver == 4 ? fl_synchsafe(b+i+4) : fl_get_be32(b+i+4), k;
+      int ff = b[i+9];
+      for (k = 0; k < 4 && ((b[i+k] >= 'A' && b[i+k] <= 'Z') || (b[i+k] >= '0' && b[i+k] <= '9')); k++);
+      if (k < 4 || len > size-i-10) break;  /* padding or the end */
+      i += 10+len;
+      /* frame flags: compression and encryption are left out; grouping, a data length and
+         (ID3v2.4) unsynchronisation are undone */
+      if (ver == 3) {
+         if (ff&0xC0) continue;
+         if ((ff&0x20) && len) {
+            d++;
+            len--;
+         }
+      } else {
+         if (ff&0x0C) continue;
+         if ((ff&0x40) && len) {
+            d++;
+            len--;
+         }
+         if (ff&0x01) {
+            if (len < 4) continue;
+            d += 4;
+            len -= 4;
+         }
+         if ((ff&0x02) || (flags&0x80)) len = fl_id3_unsync(d, len);
+      }
+      if (len > 0 && fl_id3_frame(f, id, d, len) < 0) ret = FL_ERR_ALLOC;
+   }
+   free(b);
+   return ret;
+}
+
+/* The tags of LIST/INFO and of ID3, kept apart so that ID3 wins. */
+typedef struct {
+   fl_format info, id3;
+} fl_wav_tags;
+
+/* Tags from the chunk whose header ck was just read (contents len): LIST/INFO and "id3 " (or
+   "ID3 "). The input stays at the contents. */
+static int fl_wav_chunk_tags(fl_inbuf *in, const unsigned char *ck, fl_u64 len, fl_wav_tags *t) {
+   const unsigned char *p;
+   size_t n;
+   int list = memcmp(ck, "LIST", 4) == 0;
+   if ((!list && memcmp(ck, "id3 ", 4) != 0 && memcmp(ck, "ID3 ", 4) != 0) || len > 0xFFFFFF) return FL_OK;
+   if (fl_inbuf_need(in, (size_t)len) < 0) return FL_ERR_ALLOC;
+   p = in->buf+in->pos;
+   n = (size_t)FL_MIN(len, (fl_u64)(in->len-in->pos));
+   if (list) return n >= 4 && memcmp(p, "INFO", 4) == 0 ? fl_info_tags(&t->info, p+4, n-4) : FL_OK;
+   return fl_id3_tags(&t->id3, p, n);
+}
+
+/* Sets f's tags: the ID3 ones, then those of LIST/INFO whose name ID3 does not have. */
+static int fl_wav_merge_tags(fl_format *f, const fl_wav_tags *t) {
+   int i, j;
+   for (i = 0; i < t->id3.ntags; i++)
+      if (fl_format_add_tag(f, t->id3.tags[i], (int)strlen(t->id3.tags[i])) < 0) return FL_ERR_ALLOC;
+   for (i = 0; i < t->info.ntags; i++) {
+      size_t nl = strcspn(t->info.tags[i], "=")+1;
+      for (j = 0; j < t->id3.ntags && strncmp(t->id3.tags[j], t->info.tags[i], nl) != 0; j++);
+      if (j == t->id3.ntags && fl_format_add_tag(f, t->info.tags[i], (int)strlen(t->info.tags[i])) < 0) return FL_ERR_ALLOC;
+   }
+   return FL_OK;
+}
+
 /* Foreign metadata as flac --keep-foreign-metadata stores it: one APPLICATION block "riff"
    (Wave64: "w64 ") per chunk in file order, the file header first, each chunk whole with
    its pad bytes but of "data" only the header. Adds the block of hdr (hl bytes) and body
@@ -34312,9 +34712,10 @@ static int fl_wav_keep(fl_inbuf *in, fl_format *f, int w64, const unsigned char 
    return fl_wav_add_chunk(f, w64, ck, w64 ? 24 : 8, in->buf+in->pos, (size_t)FL_MIN(body, (fl_u64)(in->len-in->pos)));
 }
 
-/* Adds the chunks after the samples, from at up to end (-1 = the end of the file); stops at
-   anything that is not a complete chunk. */
-static int fl_wav_keep_tail(fl_inbuf *in, fl_format *f, int w64, fl_i64 at, fl_i64 end, int *foreign) {
+/* Reads the chunks after the samples, from at up to end (-1 = the end of the file): their
+   tags, and with keep the chunks as foreign metadata. Stops at anything that is not a
+   complete chunk. */
+static int fl_wav_tail(fl_inbuf *in, fl_format *f, int w64, fl_i64 at, fl_i64 end, int keep, fl_wav_tags *t, int *foreign) {
    unsigned char ck[24];
    int hl = w64 ? 24 : 8, ret, i;
    if (fl_inbuf_seek(in, at) != 0) return FL_OK;
@@ -34335,23 +34736,28 @@ static int fl_wav_keep_tail(fl_inbuf *in, fl_format *f, int w64, fl_i64 at, fl_i
       if (memcmp(ck, "data", 4) == 0 || (end >= 0 && fl_inbuf_tell(in)+(fl_i64)len > end)) break;
       if (len <= 0xFFFFFF && fl_inbuf_need(in, (size_t)len) < 0) return FL_ERR_ALLOC;
       if (len <= 0xFFFFFF && in->len-in->pos < len) break;  /* cut off */
-      if ((ret = fl_wav_keep(in, f, w64, ck, len, pad, foreign)) != FL_OK) return ret;
+      if (keep && (ret = fl_wav_keep(in, f, w64, ck, len, pad, foreign)) != FL_OK) return ret;
+      if (!w64 && (ret = fl_wav_chunk_tags(in, ck, len, t)) != FL_OK) return ret;
       fl_inbuf_skip(in, len+pad);
    }
    return FL_OK;
 }
 
-/* Opens WAV input: the header is read up to the samples. keep: collect the foreign
-   metadata into fmt.blocks (only if there are other chunks than "fmt " and "data"). */
+/* Opens WAV input: the header is read up to the samples, and the tags of LIST/INFO and ID3
+   chunks (after the samples too, if the input can seek). keep: collect the foreign metadata
+   into fmt.blocks (only if there are other chunks than "fmt " and "data"). */
 static int fl_wav_open(fl_inbuf *in, int keep, fl_source **out) {
    unsigned char hdr[40], ck[24], fmt[40];
    int have_fmt = 0, ret, k, bytes = 0, C = 0, shift = 0, w64, rf64, foreign = 0;
    fl_i64 data_len = -1, ds64_data = -1, ds64_riff = -1, end;
    fl_wav_src *w = (fl_wav_src*)calloc(1, sizeof(*w));
    fl_format f;
+   fl_wav_tags t;
    *out = NULL;
    if (!w) return FL_ERR_ALLOC;
    fl_format_init(&f);
+   fl_format_init(&t.info);
+   fl_format_init(&t.id3);
    ret = FL_ERR_BAD_FILE;
    if (fl_inbuf_need(in, 40) < 0) {
       ret = FL_ERR_ALLOC;
@@ -34386,6 +34792,10 @@ static int fl_wav_open(fl_inbuf *in, int keep, fl_source **out) {
          pad = (int)(len&1);
       }
       if (keep && (k = fl_wav_keep(in, &f, w64, ck, len, pad, &foreign)) != FL_OK) {
+         ret = k;
+         goto fail;
+      }
+      if (!w64 && (k = fl_wav_chunk_tags(in, ck, len, &t)) != FL_OK) {
          ret = k;
          goto fail;
       }
@@ -34435,13 +34845,13 @@ static int fl_wav_open(fl_inbuf *in, int keep, fl_source **out) {
       ret = FL_ERR_UNSUPPORTED;
       goto fail;
    }
-   if (keep && in->seekable && data_len >= 0) {
+   if (in->seekable && data_len >= 0) {
       /* the chunks after the samples, up to the end the header gives */
       fl_i64 back = fl_inbuf_tell(in), at = back+data_len+(w64 ? (8-data_len%8)%8 : data_len&1);
       end = w64 ? (fl_i64)FL_MIN(fl_get_le64(hdr+16), (fl_u64)1<<62) : rf64 ? (ds64_riff >= 0 ? 8+ds64_riff : -1) :
             8+(fl_i64)fl_get_le32(hdr+4);
       if (end < at) end = -1;  /* a size that streaming writers leave wrong */
-      if ((k = fl_wav_keep_tail(in, &f, w64, at, end, &foreign)) != FL_OK) {
+      if ((k = fl_wav_tail(in, &f, w64, at, end, keep, &t, &foreign)) != FL_OK) {
          ret = k;
          goto fail;
       }
@@ -34456,6 +34866,12 @@ static int fl_wav_open(fl_inbuf *in, int keep, fl_source **out) {
       free(f.blocks);
       f.blocks = NULL;
    }
+   if ((k = fl_wav_merge_tags(&f, &t)) != FL_OK) {
+      ret = k;
+      goto fail;
+   }
+   fl_format_free(&t.info);
+   fl_format_free(&t.id3);
    if (f.channel_mask == fl_default_mask(C)) f.channel_mask = 0;
    f.channels = C;
    f.frames = data_len >= 0 ? data_len/((fl_i64)bytes*C) : -1;
@@ -34479,6 +34895,8 @@ static int fl_wav_open(fl_inbuf *in, int keep, fl_source **out) {
    return FL_OK;
 fail:
    fl_format_free(&f);
+   fl_format_free(&t.info);
+   fl_format_free(&t.id3);
    free(w->buf);
    free(w->pcm);
    free(w);

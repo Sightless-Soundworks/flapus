@@ -446,6 +446,12 @@ and writes its messages to a console as UTF-16, so names such as `æøå.flac` s
   `--bits`. Bit depths other than 8, 12, 16, 20, 24 and 32 need `--lax` (or `--bits`).
   32-bit audio gets LPC and stereo decorrelation (33-bit side channel) like any other
   bit depth.
+- WAV input gives tags too: from a `LIST/INFO` chunk (with the names ffmpeg maps: `INAM`
+  TITLE, `IART` ARTIST, `IPRD` ALBUM, `ICRD` DATE, ...; text that is not UTF-8 is read as
+  Windows-1252) and from an ID3v2.3 or 2.4 chunk (`id3 `), with the names Picard maps
+  (TXXX by its description, comments without a description, lyrics and pictures). ID3 wins
+  where both have a name; "3/12" becomes TRACKNUMBER and TOTALTRACKS (DISCNUMBER and
+  TOTALDISCS). Chunks after the samples are read only from a file, not from stdin.
 - Tags and pictures carry over between FLAC and Opus:
   - FLAC pictures become `METADATA_BLOCK_PICTURE` comments in Opus, and back.
   - On Opus → FLAC the Opus encoder tags are dropped.
