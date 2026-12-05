@@ -81,6 +81,8 @@ static void usage(FILE *f) {
       "FLAC output:\n"
       "      --level N        0 (fastest) .. 8 (smallest), default 5\n"
       "  -V, --verify         decode every frame again and compare it with the input\n"
+      "      --cuesheet FILE  store the cue sheet FILE as a CUESHEET block, as flac\n"
+      "                       (WAV or FLAC input of one album; replaces the input's)\n"
       "      --lax            allow streams outside the FLAC subset (even smaller, but\n"
       "                       not every hardware player supports them)\n"
       "      --threads N      encoder threads, at most 64 (default 0 = one per CPU)\n"
@@ -180,7 +182,8 @@ static const char *const flag_opts[] = {"-h", "--help", "-v", "--version", "-s",
                                         "--downmix-mono", "--downmix-stereo", NULL};
 static const char *const value_opts[] = {"--format", "--level", "--threads", "--rate", "--bits", "--bitrate", "--comp",
                                          "--framesize", "--quality", "--expect-loss", "--padding", "--serial", "--search",
-                                         "-T", "--tag", "--tag-from-file", "--picture", "--output-dir", NULL};
+                                         "-T", "--tag", "--tag-from-file", "--picture", "--output-dir", "--cuesheet",
+                                         NULL};
 
 /* How many arguments option a takes, 0 or 1 (v: the next argument or NULL), or -1 if a
    is not an option. */
@@ -589,8 +592,40 @@ done:
 
 typedef struct {
    int silent, force, delete_input, padding_on, many, test;
-   const char *out_dir;
+   const char *out_dir, *cue_path;
 } cli_settings;
+
+/* --cuesheet: checks the cue sheet against the input as the FLAC encoder will, for a message
+   with the line. Returns 0, or 1 after an error message. */
+static int check_cuesheet(const char *in_path, const fl_options *opt, const char *cue_path) {
+   fl_reader *r;
+   fl_info info;
+   unsigned char *blk;
+   const char *why;
+   int err, len, line, ogg;
+   long long at;
+   if (fl_is_std(in_path)) return 0;  /* stdin can be read only once: the encoder checks it */
+   if (input_format(in_path, opt, &ogg, &at) == FL_FORMAT_OPUS) {
+      eprintf("Error: --cuesheet needs WAV or FLAC input (the length of Opus is not exact)\n");
+      return 1;
+   }
+   if (!(r = fl_reader_open(in_path, opt, &err))) {
+      eprintf("Error: %s: %s\n", in_path, fl_error_text(err));
+      return 1;
+   }
+   fl_reader_info(r, &info);
+   fl_reader_close(r);
+   if (info.frames <= 0) {
+      eprintf("Error: --cuesheet needs an input whose length is known\n");
+      return 1;
+   }
+   err = fl_cuesheet_block(opt->cuesheet, info.rate, fl_cue_is_cd(info.channels, opt->bits ? opt->bits : info.bits, info.rate),
+                           info.frames, &blk, &len, &line, &why);
+   if (err == FL_OK) free(blk);
+   else if (why) eprintf("Error: cue sheet %s, line %d: %s\n", cue_path, line, why);
+   else eprintf("Error: %s\n", fl_error_text(err));
+   return err != FL_OK;
+}
 
 /* Converts in_path to out_path (NULL: onto the input itself, FLAC to FLAC or Opus to Opus).
    Returns 0, or 1 after an error message. */
@@ -632,6 +667,13 @@ static int convert_one(const char *in_path, const char *out_path, fl_options opt
    if (to_stdout && !opt.format) {
       eprintf("Error: output to stdout needs --format\n");
       return 1;
+   }
+   if (opt.cuesheet) {
+      if ((opt.format ? opt.format : fl_format_from_name(out_path)) != FL_FORMAT_FLAC) {
+         eprintf("Error: --cuesheet is for FLAC output\n");
+         return 1;
+      }
+      if (check_cuesheet(in_path, &opt, c.cue_path)) return 1;
    }
    if (c.delete_input && strcmp(in_path, "-") == 0) {
       eprintf("Error: --delete-input-file needs an input file\n");
@@ -927,6 +969,15 @@ static int run(int argc, char **argv) {
          c.padding_on = 0;  /* the last --padding counts */
       } else if (strcmp(a, "--output-dir") == 0) {
          c.out_dir = v;
+      } else if (strcmp(a, "--cuesheet") == 0) {
+         size_t n;
+         unsigned char *b = read_file(v, 1<<20, &n, "cue sheet");
+         if ((ok = b != NULL) && strlen((const char*)b) != n) {
+            eprintf("Error: the cue sheet %s contains a zero byte\n", v);
+            ok = 0;
+         }
+         opt.cuesheet = (const char*)b;
+         c.cue_path = v;
       } else if (strcmp(a, "--search") == 0) {
          ok = get_int(a, v, 0, 1<<30, &opt.search);
       } else if (strcmp(a, "--serial") == 0) {
@@ -949,7 +1000,7 @@ static int run(int argc, char **argv) {
              strcmp(a, "--bits") != 0 && strcmp(a, "--format") != 0 && strcmp(a, "--padding") != 0 &&
              strcmp(a, "--serial") != 0 && strcmp(a, "--search") != 0 && strcmp(a, "-T") != 0 &&
              strcmp(a, "--tag") != 0 && strcmp(a, "--tag-from-file") != 0 && strcmp(a, "--picture") != 0 &&
-             strcmp(a, "--output-dir") != 0)
+             strcmp(a, "--output-dir") != 0 && strcmp(a, "--cuesheet") != 0)
             note(opts, sizeof(opts), a, v);
          i++;
       }
@@ -968,6 +1019,10 @@ static int run(int argc, char **argv) {
       return 1;
    }
    if (c.test) return test_all(path, paths, &opt, c);
+   if (opt.cuesheet && paths > 1 && c.out_dir) {
+      eprintf("Error: --cuesheet goes with one input only\n");
+      return 1;
+   }
    if (c.out_dir) {
       c.many = paths > 1;
       return convert_all(path, paths, &opt, c);

@@ -203,6 +203,12 @@ file it links to, so the links stay. A device or pipe, such as `/dev/null`, a FI
   `flac -V` does; a mismatch stops with an error. It is off by default and makes level 5
   about 20 % slower.
 - `--no-seektable` leaves out the seek table (a point every 10 seconds by default).
+- `--cuesheet FILE` stores a cue sheet (of one album in one file) as a `CUESHEET` block,
+  with flac's rules: for CD audio (1-2 channels, 16 bits, 44.1 kHz) the times are
+  `MM:SS:FF`, the lead-in is 2 s and the lead-out track 170; otherwise `MM:SS.ss` and sample
+  numbers are also allowed. Errors give the line. It replaces a cue sheet of FLAC input and
+  needs WAV or FLAC input (the length of Opus is not exact). Unlike flac, no seek points
+  are added at the tracks.
 - `--padding` reserves 8192 free bytes for later tag edits, `--padding N` N bytes. By
   default there is no padding.
 - `--threads N` sets the number of encoder threads, at most 64. The default is 0, one

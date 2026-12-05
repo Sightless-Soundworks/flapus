@@ -2548,6 +2548,7 @@ typedef struct {
    fl_frame_job *jobs;
    int njobs, seg_len;  /* seg_len: samples of the batch */
    int padding, want_seek, frame_api, verify;
+   const char *cuesheet;  /* fl_options.cuesheet */
    int avx2;              /* the CPU has AVX2 */
    int nseek, seek_k, seek_fill;  /* seek points (one per 10 s), next target, points known */
    fl_u64 *seek;          /* per point: first sample, frame offset and samples of its frame */
@@ -2602,11 +2603,334 @@ static void fl_block_header(fl_flac_sink *s, int type, int last, fl_u32 len) {
    s->base.out_bytes += 4+len;
 }
 
+/* ---- Cue sheets (fl_options.cuesheet), read as flac --cuesheet reads them ---- */
+
+typedef struct {
+   fl_u64 offset;
+   int number, type, pre, first, n;  /* first, n: its index points in the index array */
+   char isrc[13];
+} fl_cue_track;
+
+typedef struct {
+   fl_u64 offset;  /* from the track's offset */
+   int number;
+} fl_cue_index;
+
+/* 1 for a CD-DA stream, whose cue sheet follows the CD rules. */
+static int fl_cue_is_cd(int channels, int bits, int rate) { return channels <= 2 && bits == 16 && rate == 44100; }
+
+static int fl_cue_is(const char *a, const char *b) {
+   for (; *a && *b; a++, b++)
+      if ((*a >= 'a' && *a <= 'z' ? *a-32 : *a) != *b) return 0;
+   return !*a && !*b;
+}
+
+/* The next field of the line at *s (with quotes: a quoted one may hold spaces), ended with a
+   zero byte; NULL if there is none. */
+static char *fl_cue_field(char **s, int quotes) {
+   char *p;
+   while (**s && strchr(" \t\r", **s)) (*s)++;
+   if (!**s) return NULL;
+   if (quotes && **s == '"') {
+      p = ++*s;
+      if (!(*s = strchr(p, '"'))) {
+         *s = p+strlen(p);
+         return NULL;
+      }
+      *(*s)++ = 0;
+      return p;
+   }
+   p = *s;
+   while (**s && !strchr(" \t\r", **s)) (*s)++;
+   if (**s) *(*s)++ = 0;
+   return p;
+}
+
+/* Digits only, or -1. */
+static fl_i64 fl_cue_int(const char *s) {
+   fl_i64 v = 0;
+   if (!*s) return -1;
+   for (; *s; s++) {
+      if (*s < '0' || *s > '9' || v > ((fl_i64)1<<58)) return -1;
+      v = v*10+(*s-'0');
+   }
+   return v;
+}
+
+/* MM:SS:FF (seconds below 60, CD frames below 75) as a sample number, or -1. */
+static fl_i64 fl_cue_msf(const char *p, int rate) {
+   fl_i64 m = 0;
+   int k, sec = 0, fr = 0;
+   for (k = 0; *p >= '0' && *p <= '9' && m < ((fl_i64)1<<40); p++, k++) m = m*10+(*p-'0');
+   if (!k || *p++ != ':') return -1;
+   for (k = 0; k < 2 && *p >= '0' && *p <= '9'; p++, k++) sec = sec*10+(*p-'0');
+   if (!k || *p++ != ':' || sec >= 60) return -1;
+   for (k = 0; k < 2 && *p >= '0' && *p <= '9'; p++, k++) fr = fr*10+(*p-'0');
+   if (!k || *p || fr >= 75) return -1;
+   return (m*60+sec)*rate+(fl_i64)fr*(rate/75);
+}
+
+/* MM:SS.ss (outside CD-DA) as a sample number, or -1. */
+static fl_i64 fl_cue_ms(const char *p, int rate) {
+   fl_i64 m = 0, sec = 0;
+   double frac = 0, scale = 1;
+   int k;
+   for (k = 0; *p >= '0' && *p <= '9' && m < ((fl_i64)1<<40); p++, k++) m = m*10+(*p-'0');
+   if (!k || *p++ != ':') return -1;
+   for (k = 0; *p >= '0' && *p <= '9' && sec < 60; p++, k++) sec = sec*10+(*p-'0');
+   if (*p == '.')
+      for (p++; *p >= '0' && *p <= '9'; p++, k++) frac += (*p-'0')*(scale /= 10);
+   if (!k || *p || sec >= 60) return -1;
+   return (m*60+sec)*rate+(fl_i64)(frac*rate);
+}
+
+/* The CUESHEET block of the cue sheet text for frames samples per channel, with flac's
+   rules: on a CD (fl_cue_is_cd) a lead-in of 2 s and the lead-out track 170, else 255.
+   Returns FL_OK with the block in *blk (*len bytes; free it), FL_ERR_ALLOC, or
+   FL_ERR_BAD_ARG with the line number and the reason. */
+static int fl_cuesheet_block(const char *text, int rate, int is_cd, fl_i64 frames, unsigned char **blk, int *len,
+                             int *line, const char **why) {
+   fl_cue_track tr[256];
+   fl_cue_index *idx = NULL, *ni2;
+   char *buf, *ln, *next, *f, catalog[129];
+   int nt = 0, ni = 0, cap = 0, in_index = -1, has_cat = 0, has_flags = 0, has_isrc = 0, files = 0, i, ret = FL_ERR_BAD_ARG;
+   int out_num = is_cd ? 170 : 255;
+   fl_u64 lead_in = is_cd ? 2*44100 : 0;
+   fl_i64 x;
+   unsigned char *p;
+   *blk = NULL;
+   *len = *line = 0;
+   *why = NULL;
+   catalog[0] = 0;
+   if (!(buf = (char*)malloc(strlen(text)+1))) return FL_ERR_ALLOC;
+   strcpy(buf, text);
+   for (ln = buf; ln; ln = next) {
+      fl_cue_track *t = nt ? &tr[nt-1] : NULL;
+      if ((next = strchr(ln, '\n'))) *next++ = 0;
+      ++*line;
+      if (!(f = fl_cue_field(&ln, 0))) continue;
+      if (fl_cue_is(f, "CATALOG")) {
+         if (has_cat) {
+            *why = "found multiple CATALOG commands";
+            goto done;
+         }
+         if (!(f = fl_cue_field(&ln, 1))) {
+            *why = "CATALOG is missing catalog number";
+            goto done;
+         }
+         if (strlen(f) >= sizeof(catalog) || (is_cd && (strlen(f) != 13 || strspn(f, "0123456789") != 13))) {
+            *why = is_cd ? "CD-DA CATALOG number must be 13 decimal digits" : "CATALOG number is too long";
+            goto done;
+         }
+         strcpy(catalog, f);
+         has_cat = 1;
+      } else if (fl_cue_is(f, "FLAGS")) {
+         if (has_flags) {
+            *why = "found multiple FLAGS commands";
+            goto done;
+         }
+         if (!t || in_index >= 0) {
+            *why = "FLAGS command must come after TRACK but before INDEX";
+            goto done;
+         }
+         while ((f = fl_cue_field(&ln, 0)))
+            if (fl_cue_is(f, "PRE")) t->pre = 1;
+         has_flags = 1;
+      } else if (fl_cue_is(f, "INDEX")) {
+         if (!t) {
+            *why = "found INDEX before any TRACK";
+            goto done;
+         }
+         if (!(f = fl_cue_field(&ln, 0)) || (x = fl_cue_int(f)) < 0 || x > 255) {
+            *why = f ? "INDEX has invalid index number" : "INDEX is missing index number";
+            goto done;
+         }
+         in_index = (int)x;
+         if (t->n == 0 ? in_index > 1 : in_index != idx[ni-1].number+1) {
+            *why = t->n == 0 ? "first INDEX number of a TRACK must be 0 or 1" : "INDEX numbers must be sequential";
+            goto done;
+         }
+         if (is_cd && in_index > 99) {
+            *why = "CD-DA INDEX number must be between 0 and 99, inclusive";
+            goto done;
+         }
+         if (!(f = fl_cue_field(&ln, 0))) {
+            *why = "INDEX is missing an offset after the index number";
+            goto done;
+         }
+         if ((x = fl_cue_msf(f, rate)) < 0) {
+            if (is_cd) {
+               *why = "illegal INDEX offset (not of the form MM:SS:FF)";
+               goto done;
+            }
+            if ((x = fl_cue_ms(f, rate)) < 0 && (x = fl_cue_int(f)) < 0) {
+               *why = "illegal INDEX offset";
+               goto done;
+            }
+         } else if (rate%75 && x) {
+            *why = "illegal INDEX offset (MM:SS:FF form not allowed if sample rate is not a multiple of 75)";
+            goto done;
+         }
+         if (is_cd && nt == 1 && t->n == 0 && x != 0) {
+            *why = "first INDEX of first TRACK must have an offset of 00:00:00";
+            goto done;
+         }
+         if (t->n == 0) t->offset = (fl_u64)x;
+         if (is_cd && ((t->n > 0 && (fl_u64)x <= t->offset+idx[ni-1].offset) ||
+                       (t->n == 0 && nt > 1 && (fl_u64)x <= tr[nt-2].offset+idx[ni-1].offset))) {
+            *why = "CD-DA INDEX offsets must increase in time";
+            goto done;
+         }
+         if (x >= frames) {
+            *why = "INDEX is beyond the end of the audio";
+            goto done;
+         }
+         if (ni == cap) {
+            cap = 2*cap+16;
+            if (!(ni2 = (fl_cue_index*)realloc(idx, sizeof(*idx)*cap))) {
+               ret = FL_ERR_ALLOC;
+               goto done;
+            }
+            idx = ni2;
+         }
+         idx[ni].offset = (fl_u64)x-t->offset;
+         idx[ni++].number = in_index;
+         t->n++;
+      } else if (fl_cue_is(f, "ISRC")) {
+         char *l, *r;
+         if (has_isrc) {
+            *why = "found multiple ISRC commands";
+            goto done;
+         }
+         if (!t || in_index >= 0) {
+            *why = "ISRC command must come after TRACK but before INDEX";
+            goto done;
+         }
+         if (!(f = fl_cue_field(&ln, 1))) {
+            *why = "ISRC is missing ISRC number";
+            goto done;
+         }
+         for (l = r = f; *r; r++)
+            if (*r != '-') *l++ = *r;  /* without dashes */
+         *l = 0;
+         if (strlen(f) != 12 || strspn(f, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") < 5 || strspn(f+5, "0123456789") != 7) {
+            *why = "invalid ISRC number";
+            goto done;
+         }
+         strcpy(t->isrc, f);
+         has_isrc = 1;
+      } else if (fl_cue_is(f, "TRACK")) {
+         if (t && (t->n == 0 || (is_cd && idx[t->first].number != 1 && (t->n < 2 || idx[t->first+1].number != 1)))) {
+            *why = is_cd ? "previous TRACK must specify at least one INDEX 01" : "previous TRACK must specify at least one INDEX";
+            goto done;
+         }
+         if (!(f = fl_cue_field(&ln, 0)) || (x = fl_cue_int(f)) < 0) {
+            *why = f ? "TRACK has invalid track number" : "TRACK is missing track number";
+            goto done;
+         }
+         if (x == 0 || (is_cd && x > 99) || (!is_cd && x >= 255)) {
+            *why = x == 0 ? "TRACK number must be greater than 0" : is_cd ? "CD-DA TRACK number must be between 1 and 99, inclusive" :
+                   x == 255 ? "TRACK number 255 is reserved for the lead-out" : "TRACK number must be between 1 and 254, inclusive";
+            goto done;
+         }
+         if (nt == 254) {
+            *why = "more than 254 TRACK commands";
+            goto done;
+         }
+         if (is_cd && t && x != t->number+1) {
+            *why = "CD-DA TRACK numbers must be sequential";
+            goto done;
+         }
+         if (!(f = fl_cue_field(&ln, 0))) {
+            *why = "TRACK is missing a track type after the track number";
+            goto done;
+         }
+         memset(&tr[nt], 0, sizeof(tr[nt]));
+         tr[nt].number = (int)x;
+         tr[nt].type = !fl_cue_is(f, "AUDIO");
+         tr[nt++].first = ni;
+         in_index = -1;
+         has_flags = has_isrc = 0;
+      } else if (fl_cue_is(f, "REM")) {
+         if (!(f = fl_cue_field(&ln, 0))) continue;
+         if (strcmp(f, "FLAC__lead-in") == 0) {
+            if (!(f = fl_cue_field(&ln, 0)) || (x = fl_cue_int(f)) < 0 || (is_cd && x%588)) {
+               *why = !f ? "FLAC__lead-in is missing offset" : x < 0 ? "illegal FLAC__lead-in offset" :
+                      "illegal CD-DA FLAC__lead-in offset, must be even multiple of 588 samples";
+               goto done;
+            }
+            lead_in = (fl_u64)x;
+         } else if (strcmp(f, "FLAC__lead-out") == 0) {
+            fl_i64 num;
+            if (!(f = fl_cue_field(&ln, 0)) || (num = fl_cue_int(f)) < 0 || num > 255) {
+               *why = f ? "illegal FLAC__lead-out track number" : "FLAC__lead-out is missing track number";
+               goto done;
+            }
+            if (!(f = fl_cue_field(&ln, 0)) || (x = fl_cue_int(f)) < 0 || x != frames) {
+               *why = !f ? "FLAC__lead-out is missing offset" : x < 0 ? "illegal FLAC__lead-out offset" :
+                      "FLAC__lead-out offset does not match end-of-stream offset";
+               goto done;
+            }
+            out_num = (int)num;
+         }
+      } else if (fl_cue_is(f, "FILE") && ++files > 1) {
+         /* the offsets would start again in each file */
+         *why = "a cue sheet for more than one FILE is not supported";
+         goto done;
+      }
+   }
+   if (nt == 0 || tr[nt-1].n == 0 ||
+       (is_cd && idx[tr[nt-1].first].number != 1 && (tr[nt-1].n < 2 || idx[tr[nt-1].first+1].number != 1))) {
+      *why = nt == 0 ? "there must be at least one TRACK command" : is_cd ? "previous TRACK must specify at least one INDEX 01" :
+             "previous TRACK must specify at least one INDEX";
+      goto done;
+   }
+   if (out_num == 0) {
+      *why = "cue sheet may not have a track number 0";
+      goto done;
+   }
+   /* the block: catalog, lead-in, CD flag, tracks with their index points, the lead-out */
+   *len = 396+36*(nt+1)+12*ni;
+   if (!(p = *blk = (unsigned char*)calloc(*len, 1))) {
+      ret = FL_ERR_ALLOC;
+      goto done;
+   }
+   memcpy(p, catalog, strlen(catalog));
+   for (i = 0; i < 8; i++) p[128+i] = (unsigned char)(lead_in>>(56-8*i));
+   p[136] = (unsigned char)(is_cd ? 0x80 : 0);
+   p[395] = (unsigned char)(nt+1);
+   p += 396;
+   for (i = 0; i <= nt; i++) {
+      fl_cue_track *t = &tr[i];
+      int k, j;
+      if (i == nt) {
+         memset(t, 0, sizeof(*t));
+         t->offset = (fl_u64)frames;
+         t->number = out_num;
+      }
+      for (k = 0; k < 8; k++) p[k] = (unsigned char)(t->offset>>(56-8*k));
+      p[8] = (unsigned char)t->number;
+      memcpy(p+9, t->isrc, strlen(t->isrc));
+      p[21] = (unsigned char)(t->type<<7|t->pre<<6);
+      p[35] = (unsigned char)t->n;
+      p += 36;
+      for (j = 0; j < t->n; j++, p += 12) {
+         for (k = 0; k < 8; k++) p[k] = (unsigned char)(idx[t->first+j].offset>>(56-8*k));
+         p[8] = (unsigned char)idx[t->first+j].number;
+      }
+   }
+   ret = FL_OK;
+done:
+   free(buf);
+   free(idx);
+   return ret;
+}
+
 /* Metadata: STREAMINFO, SEEKTABLE, VORBIS_COMMENT, PICTURE, kept APPLICATION/CUESHEET
-   blocks, PADDING. */
+   blocks (the CUESHEET of fl_options.cuesheet instead of the input's), PADDING. */
 static int fl_flac_metadata_out(fl_flac_sink *s, const fl_format *f) {
-   unsigned char hdr[4+4+34], zero[16], **pics = NULL;
-   int i, npic = 0, ntag = 0, nblk = f->nblocks, *plen = NULL, ret = FL_OK;
+   unsigned char hdr[4+4+34], zero[16], **pics = NULL, *cue = NULL;
+   int i, k, npic = 0, ntag = 0, nblk = f->nblocks, *plen = NULL, cue_len = 0, ret = FL_OK;
    const char *vendor = "flapus";
    fl_u64 clen = 4+strlen(vendor)+4;  /* VORBIS_COMMENT length */
    char mask_tag[64];
@@ -2623,6 +2947,16 @@ static int fl_flac_metadata_out(fl_flac_sink *s, const fl_format *f) {
    }
    /* a block length has 24 bits: refuse what does not fit rather than lose it */
    if (ntag && clen > 0xFFFFFF) return FL_ERR_TOO_LARGE;
+   if (s->cuesheet) {
+      /* it needs the exact length for the lead-out */
+      int line;
+      const char *why;
+      if (fl_exact_frames(f) <= 0) return FL_ERR_BAD_ARG;
+      if ((ret = fl_cuesheet_block(s->cuesheet, f->rate, fl_cue_is_cd(f->channels, f->bits, f->rate), f->frames, &cue, &cue_len,
+                                   &line, &why)) != FL_OK)
+         return ret;
+      for (i = 0, nblk = 1; i < f->nblocks; i++) nblk += f->blocks[i].type != 5;
+   }
    /* pictures that decode to a valid block */
    pics = (unsigned char**)calloc(f->ntags+1, sizeof(*pics));
    plen = (int*)calloc(f->ntags+1, sizeof(int));
@@ -2704,9 +3038,14 @@ static int fl_flac_metadata_out(fl_flac_sink *s, const fl_format *f) {
       fl_block_header(s, 6, i == npic-1 && !nblk && !s->padding, (fl_u32)plen[i]);
       fl_out_write(s->f, pics[i], plen[i]);
    }
-   for (i = 0; i < nblk; i++) {
-      fl_block_header(s, f->blocks[i].type, i == nblk-1 && !s->padding, (fl_u32)f->blocks[i].len);
+   for (i = k = 0; i < f->nblocks; i++) {
+      if (cue && f->blocks[i].type == 5) continue;
+      fl_block_header(s, f->blocks[i].type, ++k == nblk && !s->padding, (fl_u32)f->blocks[i].len);
       fl_out_write(s->f, f->blocks[i].data, f->blocks[i].len);
+   }
+   if (cue) {
+      fl_block_header(s, 5, !s->padding, (fl_u32)cue_len);
+      fl_out_write(s->f, cue, cue_len);
    }
    if (s->padding) {
       unsigned char z[256];
@@ -2724,6 +3063,7 @@ done:
       for (i = 0; i < npic; i++) free(pics[i]);
    free(pics);
    free(plen);
+   free(cue);
    return ret;
 }
 
@@ -3360,6 +3700,7 @@ static fl_sink *fl_flac_sink_create(fl_out *out, const fl_options *opt, int *err
    s->padding = opt->padding;
    s->want_seek = opt->flac_seektable;
    s->verify = opt->flac_verify;
+   s->cuesheet = opt->cuesheet;
    s->nthreads = opt->threads > 0 ? opt->threads : opt->threads == 0 ? fl_cpu_count() : 1;
    if (s->nthreads > FL_MAX_THREADS) s->nthreads = FL_MAX_THREADS;
    if (s->nthreads < 1) s->nthreads = 1;

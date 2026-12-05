@@ -139,6 +139,10 @@ typedef struct {
                           blocks "riff" (Wave64: "w64 ") as flac --keep-foreign-metadata does, and
                           written back into WAV output */
    long long serialno; /* Ogg serial number of Opus output, 0..4294967295; -1 (default) = random */
+   const char *cuesheet; /* FLAC output: a cue sheet (text, read as flac --cuesheet reads it) for a
+                          CUESHEET block, which replaces the input's; needs WAV or FLAC input of
+                          known length, else FL_ERR_BAD_ARG, as for a cue sheet that is not valid.
+                          NULL (default) = none */
    int strict;         /* 1 = damage that decoding otherwise passes over, as opusdec does, is an
                           error FL_ERR_BAD_FILE: an Ogg page with a wrong CRC, missing pages, an
                           invalid Opus packet; 0 (default) = pass over it */
