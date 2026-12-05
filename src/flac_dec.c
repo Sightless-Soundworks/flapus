@@ -764,7 +764,7 @@ static int fl_oggflac_seek(fl_source *src, fl_i64 frame, fl_i64 *at) {
    if (!s->in->seekable && !s->in->eof) return FL_ERR_UNSUPPORTED;
    if (fl_inbuf_seek(s->in, s->ogg_start) != 0) return FL_ERR_IO;
    fl_ogg_free(&s->rd);
-   fl_ogg_init(&s->rd, s->in, "\177FLAC");
+   fl_ogg_init(&s->rd, s->in, "\177FLAC", &s->base.damaged);
    s->ogg_stop = 0;
    if ((ret = fl_oggflac_headers(s, NULL, 0)) != FL_OK) return ret;
    s->check = 0;
@@ -804,7 +804,7 @@ static int fl_flac_open(fl_inbuf *in, fl_source **out) {
       s->ogg_start = fl_inbuf_tell(in);
       s->base.step = fl_oggflac_step;
       s->base.seek = fl_oggflac_seek;
-      fl_ogg_init(&s->rd, in, "\177FLAC");
+      fl_ogg_init(&s->rd, in, "\177FLAC", &s->base.damaged);
       if ((ret = fl_oggflac_headers(s, f, 1)) != FL_OK || (ret = fl_flac_prepare(&s->d, f)) != FL_OK) goto fail;
       *out = &s->base;
       return FL_OK;

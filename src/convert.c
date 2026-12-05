@@ -413,6 +413,7 @@ static int fl_run_source(int format, fl_inbuf *in, const fl_options *opt, int ke
    while (ret == FL_OK && (ret = src->step(src, sink)) > 0) ret = FL_OK;
    if (ret == FL_OK) ret = sink->finish(sink);
    if (ret == FL_OK) ret = src->end_status;
+   if (ret == FL_OK && opt->strict && src->damaged) ret = FL_ERR_BAD_FILE;
    src->close(src);
    return ret;
 }
@@ -636,6 +637,50 @@ FLDEF int fl_convert_file(const char *in_path, const char *out_path, const fl_op
    if ((ret = fl_inbuf_open(&in, in_path)) != FL_OK) return ret;
    ret = fl_convert(&in, opt && opt->progress && !fl_is_std(in_path) ? fl_file_size(in_path) : 0, out_path, NULL, opt, &same, in_place);
    if ((ret == FL_OK || (ret == FL_ERR_CHECKSUM && !in_place)) && !fl_is_device(out_path)) fl_set_times(out_path, &t, same);
+   return ret;
+}
+
+/* A sink that drops the audio (fl_test_file). */
+static int fl_drop_start(fl_sink *s, const fl_format *f) {
+   (void)s;
+   (void)f;
+   return FL_OK;
+}
+static int fl_drop_write(fl_sink *s, const fl_i32 *pcm, int frames) {
+   (void)s;
+   (void)pcm;
+   (void)frames;
+   return FL_OK;
+}
+static int fl_drop_finish(fl_sink *s) {
+   (void)s;
+   return FL_OK;
+}
+static void fl_drop_destroy(fl_sink *s) { (void)s; }
+
+FLDEF int fl_test_file(const char *path, const fl_options *opt_in) {
+   fl_options opt;
+   fl_inbuf in;
+   fl_sink null, *sink;
+   int fmt, ret, err;
+   if (opt_in) opt = *opt_in;
+   else fl_options_init(&opt);
+   opt.strict = 1;
+   if ((ret = fl_check_options(&opt)) != FL_OK || (ret = fl_inbuf_open(&in, path)) != FL_OK) return ret;
+   memset(&null, 0, sizeof(null));
+   null.start = fl_drop_start;
+   null.write = fl_drop_write;
+   null.finish = fl_drop_finish;
+   null.destroy = fl_drop_destroy;
+   if ((ret = fmt = fl_detect_format(&in, (fl_i64)opt.search<<10)) >= 0) {
+      if (!(sink = fl_progress_wrap(&null, &opt, fmt == FL_FORMAT_WAV ? -1 : fl_is_std(path) ? 0 : fl_file_size(path), &err))) {
+         ret = err;
+      } else {
+         ret = fl_run_source(fmt, &in, &opt, 0, sink);
+         sink->destroy(sink);
+      }
+   }
+   fl_inbuf_close(&in);
    return ret;
 }
 

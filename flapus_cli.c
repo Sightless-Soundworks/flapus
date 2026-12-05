@@ -41,6 +41,7 @@ static void usage(FILE *f) {
       "flapus - Opus and FLAC encoder/decoder\n"
       "Usage: flapus [options] input [output]\n"
       "       flapus [options] --output-dir DIR input...\n"
+      "       flapus -t input...\n"
       "       flapus --help | --version\n"
       "  The input format (WAV, FLAC, Ogg FLAC, Ogg Opus) is detected from the file.\n"
       "  The output format follows the extension: .wav, .flac or .opus.\n"
@@ -54,6 +55,8 @@ static void usage(FILE *f) {
       "      --format F       output format: wav, flac or opus (overrides the extension)\n"
       "      --output-dir DIR  convert each input into DIR, named after it; the output\n"
       "                       format is --format, else the input's (WAV needs --format)\n"
+      "  -t, --test           decode each input without output and report damage (the\n"
+      "                       FLAC MD5, wrong Ogg CRCs and missing pages)\n"
       "      --search N       look for the start of the stream up to N KB into the input,\n"
       "                       such as an Opus stream in an exe (default 64)\n"
       "      --padding [N]    free bytes after the tags, so tags can be edited later:\n"
@@ -170,7 +173,7 @@ static void progress(void *user, double done, double ratio) {
 }
 
 /* Options without a value, and with one (--padding takes one only if it is a number). */
-static const char *const flag_opts[] = {"-h", "--help", "-v", "--version", "-s", "--silent", "-f", "--force",
+static const char *const flag_opts[] = {"-h", "--help", "-v", "--version", "-s", "--silent", "-f", "--force", "-t", "--test",
                                         "--delete-input-file", "--lax", "--no-seektable", "--discard-foreign-metadata",
                                         "-V", "--verify", "--remove-tags", "--no-timestamp", "--no-dither", "--float",
                                         "--vbr", "--cvbr", "--hard-cbr", "--music", "--speech", "--no-phase-inv",
@@ -585,7 +588,7 @@ done:
 }
 
 typedef struct {
-   int silent, force, delete_input, padding_on, many;
+   int silent, force, delete_input, padding_on, many, test;
    const char *out_dir;
 } cli_settings;
 
@@ -688,6 +691,31 @@ static int convert_one(const char *in_path, const char *out_path, fl_options opt
       return 1;
    }
    return 0;
+}
+
+/* -t: decodes each of the n inputs without output. Returns 0, or 1 if one is damaged or
+   cannot be read. */
+static int test_all(const char **path, int n, const fl_options *opt, cli_settings c) {
+   int i, ret, failed = 0;
+   for (i = 0; i < n; i++) {
+      fl_options o = *opt;
+      progress_state ps;
+      memset(&ps, 0, sizeof(ps));
+      ps.name = strcmp(path[i], "-") == 0 ? "stdin" : path[i];
+      ps.ratio = -1;
+      if (!c.silent) {
+         o.progress = progress;
+         o.progress_user = &ps;
+      }
+      if ((ret = fl_test_file(path[i], &o)) == FL_OK) {
+         if (!c.silent) eprintf("\r%s: ok              \n", ps.name);
+      } else {
+         if (!c.silent && ps.shown) eprintf("\n");
+         eprintf("Error: %s: %s\n", ps.name, fl_error_text(ret));
+         failed = 1;
+      }
+   }
+   return failed;
 }
 
 /* dir and the file name of in, with the extension of fmt instead of its own (a new string,
@@ -796,6 +824,9 @@ static int run(int argc, char **argv) {
          return 0;
       } else if (strcmp(a, "-s") == 0 || strcmp(a, "--silent") == 0) {
          c.silent = 1;
+         takes = 0;
+      } else if (strcmp(a, "-t") == 0 || strcmp(a, "--test") == 0) {
+         c.test = 1;
          takes = 0;
       } else if (strcmp(a, "-f") == 0 || strcmp(a, "--force") == 0) {
          c.force = 1;
@@ -932,6 +963,11 @@ static int run(int argc, char **argv) {
       return 1;
    }
    opt.comment_options = opts[0] ? opts : NULL;
+   if (c.test && c.out_dir) {
+      eprintf("Error: -t writes no output, so --output-dir does not go with it\n");
+      return 1;
+   }
+   if (c.test) return test_all(path, paths, &opt, c);
    if (c.out_dir) {
       c.many = paths > 1;
       return convert_all(path, paths, &opt, c);

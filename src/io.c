@@ -24,7 +24,7 @@ static int fl_check_options(const fl_options *o) {
    if (o->quality >= 0 && o->bitrate > 0) return FL_ERR_BAD_ARG;
    if (o->signal < 0 || o->signal > 2 || o->expect_loss < 0 || o->expect_loss > 100) return FL_ERR_BAD_ARG;
    if (o->downmix < 0 || o->downmix > 2 || o->padding < 0 || o->padding > 0xFFFFFF) return FL_ERR_BAD_ARG;
-   if ((o->flac_seektable|o->flac_verify|o->keep_time|o->remove_tags|o->discard_foreign) & ~1) return FL_ERR_BAD_ARG;
+   if ((o->flac_seektable|o->flac_verify|o->keep_time|o->remove_tags|o->discard_foreign|o->strict) & ~1) return FL_ERR_BAD_ARG;
    if (o->ntags < 0 || (o->ntags && !o->tags)) return FL_ERR_BAD_ARG;
    for (i = 0; i < o->ntags; i++)
       if (!fl_tag_valid(o->tags[i])) return FL_ERR_BAD_ARG;
@@ -569,6 +569,7 @@ struct fl_source {
    int (*seek)(fl_source *s, fl_i64 frame, fl_i64 *at);
    void (*close)(fl_source *s);
    int end_status;  /* FL_ERR_CHECKSUM after a FLAC file read to the end whose MD5 differs */
+   int damaged;     /* damage passed over (fl_options.strict) */
 };
 
 /* Default WAVE_FORMAT_EXTENSIBLE channel masks (FLAC channel order). */

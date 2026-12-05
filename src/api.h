@@ -139,6 +139,9 @@ typedef struct {
                           blocks "riff" (Wave64: "w64 ") as flac --keep-foreign-metadata does, and
                           written back into WAV output */
    long long serialno; /* Ogg serial number of Opus output, 0..4294967295; -1 (default) = random */
+   int strict;         /* 1 = damage that decoding otherwise passes over, as opusdec does, is an
+                          error FL_ERR_BAD_FILE: an Ogg page with a wrong CRC, missing pages, an
+                          invalid Opus packet; 0 (default) = pass over it */
    int keep_time;      /* fl_convert_file: 1 = the output gets the input's modification time, and
                           from FLAC to FLAC or Opus to Opus also its creation time; 0 (default) = not */
    /* Progress during fl_convert_file (NULL = none). done: 0..1 (-1 if the length is unknown),
@@ -169,6 +172,11 @@ FLDEF void fl_options_init(fl_options *opt);
    A FLAC input whose MD5 differs (FL_ERR_CHECKSUM) is still written to out_path, unless
    out_path is in_path: the damaged file is not replaced. */
 FLDEF int fl_convert_file(const char *in_path, const char *out_path, const fl_options *opt);
+
+/* Decodes the file at path to the end without output, as flac -t does, with opt->strict
+   set: FL_OK if it is undamaged, else the error, such as FL_ERR_CHECKSUM (FLAC MD5) or
+   FL_ERR_BAD_FILE. opt->progress is called as in fl_convert_file (ratio -1). */
+FLDEF int fl_test_file(const char *path, const fl_options *opt);
 
 /* Decoded audio in memory: interleaved samples in WAV/FLAC channel order, right-justified
    to 'bits' bits (float bit patterns if is_float). */

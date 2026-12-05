@@ -30,12 +30,14 @@ typedef struct {
    int cur_len;
    fl_ogg_queue q;
    fl_i64 link_start;   /* offset of the page that started the last link */
+   int *damaged;        /* counts pages with a wrong CRC and gaps (fl_source.damaged) */
 } fl_ogg_reader;
 
-static void fl_ogg_init(fl_ogg_reader *r, fl_inbuf *in, const char *magic) {
+static void fl_ogg_init(fl_ogg_reader *r, fl_inbuf *in, const char *magic, int *damaged) {
    memset(r, 0, sizeof(*r));
    r->in = in;
    r->magic = magic;
+   r->damaged = damaged;
 }
 
 /* Frees the consumed packets and moves the rest to the front. */
@@ -104,6 +106,7 @@ static int fl_ogg_page(fl_ogg_reader *r) {
       /* a truncated page ends the readable input */
       if (b->len-b->pos < (size_t)len) break;
       if (fl_ogg_page_crc(h, len) != fl_get_le32(h+22)) {
+         (*r->damaged)++;
          b->pos++;  /* damaged: on to the next page */
          continue;
       }
@@ -142,6 +145,7 @@ static int fl_ogg_page(fl_ogg_reader *r) {
       added = r->q.count;
       if (r->have_seq && seq != r->seq+1) {
          /* pages are missing: drop the packet they cut */
+         (*r->damaged)++;
          free(r->cur);
          r->cur = NULL;
          r->cur_len = 0;
@@ -687,7 +691,10 @@ static int fl_opus_group(fl_opus_file *o, const fl_ogg_packet *pk, int n) {
    for (k = 0; k < n; k++) {
       int dur = fl_packet_duration(pk[k].data, pk[k].len), trimmed, got, skip;
       float *out = o->pcm, *pcm = o->pcm;
-      if (dur <= 0) continue;
+      if (dur <= 0) {
+         o->base.damaged++;  /* not a valid Opus packet */
+         continue;
+      }
       got = fl_opus_ms_decode_float(o->dec, pk[k].data, pk[k].len, pcm, 5760);
       if (got < 0) return FL_ERR_BAD_FILE;
       trimmed = dur;
@@ -796,7 +803,7 @@ static int fl_opus_seek(fl_source *s, fl_i64 frame, fl_i64 *at) {
    if (w->have_rs) fl_resampler_free(&w->rs);
    w->have_rs = 0;
    fl_ogg_free(rd);
-   fl_ogg_init(rd, o->in, "OpusHead");
+   fl_ogg_init(rd, o->in, "OpusHead", &o->base.damaged);
    o->drained = 0;
    o->link = -1;
    if (best < 0) {
@@ -877,7 +884,7 @@ static int fl_opus_open(fl_inbuf *in, const fl_options *opt, fl_source **out) {
    o->base.step = fl_opus_step;
    o->base.seek = fl_opus_seek;
    o->base.close = fl_opus_close;
-   fl_ogg_init(&o->rd, in, "OpusHead");
+   fl_ogg_init(&o->rd, in, "OpusHead", &o->base.damaged);
    if (fl_inbuf_make_seekable(in) < 0) {
       ret = FL_ERR_ALLOC;
       goto fail;
@@ -958,7 +965,7 @@ static int fl_opus_open(fl_inbuf *in, const fl_options *opt, fl_source **out) {
       ret = FL_ERR_IO;
       goto fail;
    }
-   fl_ogg_init(&o->rd, in, "OpusHead");
+   fl_ogg_init(&o->rd, in, "OpusHead", &o->base.damaged);
    *out = &o->base;
    return FL_OK;
 fail:

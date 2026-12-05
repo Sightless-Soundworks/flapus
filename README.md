@@ -78,6 +78,7 @@ libopus version), the target and the compiler. The version is also `FLAPUS_VERSI
 ```bash
 flapus [options] input [output]
 flapus [options] --output-dir DIR input...
+flapus -t input...
 ```
 
 flapus detects the input format from the file content. The output format follows the
@@ -95,6 +96,11 @@ format (WAV input needs `--format`). A file that fails is reported (with its nam
 others are still converted, and flapus then exits with 1. Two inputs that would get the
 same output name are not both written.
 
+`-t` (`--test`) decodes every input without writing anything, as `flac -t` does, and shows
+`ok` or the error for each: a FLAC MD5 that differs, damaged or missing frames, and also
+damage that decoding otherwise passes over as opusdec does (Ogg pages with a wrong CRC,
+missing pages, invalid Opus packets). flapus exits with 1 if a file is damaged.
+
 ```bash
 flapus music.wav music.flac                   # FLAC subset file (level 5)
 flapus --lax music.wav music.flac             # even smaller, outside the FLAC subset
@@ -106,6 +112,7 @@ flapus -f music.flac music.flac               # recompress in place
 flapus --level 8 music.flac                   # the same without naming the output
 flapus --rate 48000 music.opus music48k.wav
 flapus --format flac --output-dir flac *.wav       # every WAV file into the folder flac
+flapus -t *.flac *.opus                       # check files for damage
 flapus --delete-input-file music.wav music.flac   # remove music.wav after success
 flapus -T "ARTIST=Someone" -T "TITLE=Song" --picture cover.jpg music.wav music.flac
 ffmpeg -i video.mkv -f wav - | flapus - audio.opus   # read from stdin
@@ -323,6 +330,9 @@ int err = fl_convert_file("in.flac", "out.opus", &opt);
 Tags to add (`opt.tags`, `opt.ntags`, the same rules as `-T`; `METADATA_BLOCK_PICTURE=`
 with a base64 FLAC picture block adds a picture) and `opt.discard_foreign` are explained in
 `src/api.h`.
+
+`fl_test_file(path, &opt)` checks a file as `-t` does; `opt.strict` makes the damage that
+decoding passes over an error in the other functions too.
 
 Audio in memory (any input format, WAV/FLAC/Opus output):
 

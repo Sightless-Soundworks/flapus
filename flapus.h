@@ -139,6 +139,9 @@ typedef struct {
                           blocks "riff" (Wave64: "w64 ") as flac --keep-foreign-metadata does, and
                           written back into WAV output */
    long long serialno; /* Ogg serial number of Opus output, 0..4294967295; -1 (default) = random */
+   int strict;         /* 1 = damage that decoding otherwise passes over, as opusdec does, is an
+                          error FL_ERR_BAD_FILE: an Ogg page with a wrong CRC, missing pages, an
+                          invalid Opus packet; 0 (default) = pass over it */
    int keep_time;      /* fl_convert_file: 1 = the output gets the input's modification time, and
                           from FLAC to FLAC or Opus to Opus also its creation time; 0 (default) = not */
    /* Progress during fl_convert_file (NULL = none). done: 0..1 (-1 if the length is unknown),
@@ -169,6 +172,11 @@ FLDEF void fl_options_init(fl_options *opt);
    A FLAC input whose MD5 differs (FL_ERR_CHECKSUM) is still written to out_path, unless
    out_path is in_path: the damaged file is not replaced. */
 FLDEF int fl_convert_file(const char *in_path, const char *out_path, const fl_options *opt);
+
+/* Decodes the file at path to the end without output, as flac -t does, with opt->strict
+   set: FL_OK if it is undamaged, else the error, such as FL_ERR_CHECKSUM (FLAC MD5) or
+   FL_ERR_BAD_FILE. opt->progress is called as in fl_convert_file (ratio -1). */
+FLDEF int fl_test_file(const char *path, const fl_options *opt);
 
 /* Decoded audio in memory: interleaved samples in WAV/FLAC channel order, right-justified
    to 'bits' bits (float bit patterns if is_float). */
@@ -33653,7 +33661,7 @@ static int fl_check_options(const fl_options *o) {
    if (o->quality >= 0 && o->bitrate > 0) return FL_ERR_BAD_ARG;
    if (o->signal < 0 || o->signal > 2 || o->expect_loss < 0 || o->expect_loss > 100) return FL_ERR_BAD_ARG;
    if (o->downmix < 0 || o->downmix > 2 || o->padding < 0 || o->padding > 0xFFFFFF) return FL_ERR_BAD_ARG;
-   if ((o->flac_seektable|o->flac_verify|o->keep_time|o->remove_tags|o->discard_foreign) & ~1) return FL_ERR_BAD_ARG;
+   if ((o->flac_seektable|o->flac_verify|o->keep_time|o->remove_tags|o->discard_foreign|o->strict) & ~1) return FL_ERR_BAD_ARG;
    if (o->ntags < 0 || (o->ntags && !o->tags)) return FL_ERR_BAD_ARG;
    for (i = 0; i < o->ntags; i++)
       if (!fl_tag_valid(o->tags[i])) return FL_ERR_BAD_ARG;
@@ -34198,6 +34206,7 @@ struct fl_source {
    int (*seek)(fl_source *s, fl_i64 frame, fl_i64 *at);
    void (*close)(fl_source *s);
    int end_status;  /* FL_ERR_CHECKSUM after a FLAC file read to the end whose MD5 differs */
+   int damaged;     /* damage passed over (fl_options.strict) */
 };
 
 /* Default WAVE_FORMAT_EXTENSIBLE channel masks (FLAC channel order). */
@@ -34820,12 +34829,14 @@ typedef struct {
    int cur_len;
    fl_ogg_queue q;
    fl_i64 link_start;   /* offset of the page that started the last link */
+   int *damaged;        /* counts pages with a wrong CRC and gaps (fl_source.damaged) */
 } fl_ogg_reader;
 
-static void fl_ogg_init(fl_ogg_reader *r, fl_inbuf *in, const char *magic) {
+static void fl_ogg_init(fl_ogg_reader *r, fl_inbuf *in, const char *magic, int *damaged) {
    memset(r, 0, sizeof(*r));
    r->in = in;
    r->magic = magic;
+   r->damaged = damaged;
 }
 
 /* Frees the consumed packets and moves the rest to the front. */
@@ -34894,6 +34905,7 @@ static int fl_ogg_page(fl_ogg_reader *r) {
       /* a truncated page ends the readable input */
       if (b->len-b->pos < (size_t)len) break;
       if (fl_ogg_page_crc(h, len) != fl_get_le32(h+22)) {
+         (*r->damaged)++;
          b->pos++;  /* damaged: on to the next page */
          continue;
       }
@@ -34932,6 +34944,7 @@ static int fl_ogg_page(fl_ogg_reader *r) {
       added = r->q.count;
       if (r->have_seq && seq != r->seq+1) {
          /* pages are missing: drop the packet they cut */
+         (*r->damaged)++;
          free(r->cur);
          r->cur = NULL;
          r->cur_len = 0;
@@ -35477,7 +35490,10 @@ static int fl_opus_group(fl_opus_file *o, const fl_ogg_packet *pk, int n) {
    for (k = 0; k < n; k++) {
       int dur = fl_packet_duration(pk[k].data, pk[k].len), trimmed, got, skip;
       float *out = o->pcm, *pcm = o->pcm;
-      if (dur <= 0) continue;
+      if (dur <= 0) {
+         o->base.damaged++;  /* not a valid Opus packet */
+         continue;
+      }
       got = fl_opus_ms_decode_float(o->dec, pk[k].data, pk[k].len, pcm, 5760);
       if (got < 0) return FL_ERR_BAD_FILE;
       trimmed = dur;
@@ -35586,7 +35602,7 @@ static int fl_opus_seek(fl_source *s, fl_i64 frame, fl_i64 *at) {
    if (w->have_rs) fl_resampler_free(&w->rs);
    w->have_rs = 0;
    fl_ogg_free(rd);
-   fl_ogg_init(rd, o->in, "OpusHead");
+   fl_ogg_init(rd, o->in, "OpusHead", &o->base.damaged);
    o->drained = 0;
    o->link = -1;
    if (best < 0) {
@@ -35667,7 +35683,7 @@ static int fl_opus_open(fl_inbuf *in, const fl_options *opt, fl_source **out) {
    o->base.step = fl_opus_step;
    o->base.seek = fl_opus_seek;
    o->base.close = fl_opus_close;
-   fl_ogg_init(&o->rd, in, "OpusHead");
+   fl_ogg_init(&o->rd, in, "OpusHead", &o->base.damaged);
    if (fl_inbuf_make_seekable(in) < 0) {
       ret = FL_ERR_ALLOC;
       goto fail;
@@ -35748,7 +35764,7 @@ static int fl_opus_open(fl_inbuf *in, const fl_options *opt, fl_source **out) {
       ret = FL_ERR_IO;
       goto fail;
    }
-   fl_ogg_init(&o->rd, in, "OpusHead");
+   fl_ogg_init(&o->rd, in, "OpusHead", &o->base.damaged);
    *out = &o->base;
    return FL_OK;
 fail:
@@ -36523,7 +36539,7 @@ static int fl_oggflac_seek(fl_source *src, fl_i64 frame, fl_i64 *at) {
    if (!s->in->seekable && !s->in->eof) return FL_ERR_UNSUPPORTED;
    if (fl_inbuf_seek(s->in, s->ogg_start) != 0) return FL_ERR_IO;
    fl_ogg_free(&s->rd);
-   fl_ogg_init(&s->rd, s->in, "\177FLAC");
+   fl_ogg_init(&s->rd, s->in, "\177FLAC", &s->base.damaged);
    s->ogg_stop = 0;
    if ((ret = fl_oggflac_headers(s, NULL, 0)) != FL_OK) return ret;
    s->check = 0;
@@ -36563,7 +36579,7 @@ static int fl_flac_open(fl_inbuf *in, fl_source **out) {
       s->ogg_start = fl_inbuf_tell(in);
       s->base.step = fl_oggflac_step;
       s->base.seek = fl_oggflac_seek;
-      fl_ogg_init(&s->rd, in, "\177FLAC");
+      fl_ogg_init(&s->rd, in, "\177FLAC", &s->base.damaged);
       if ((ret = fl_oggflac_headers(s, f, 1)) != FL_OK || (ret = fl_flac_prepare(&s->d, f)) != FL_OK) goto fail;
       *out = &s->base;
       return FL_OK;
@@ -41405,6 +41421,7 @@ static int fl_run_source(int format, fl_inbuf *in, const fl_options *opt, int ke
    while (ret == FL_OK && (ret = src->step(src, sink)) > 0) ret = FL_OK;
    if (ret == FL_OK) ret = sink->finish(sink);
    if (ret == FL_OK) ret = src->end_status;
+   if (ret == FL_OK && opt->strict && src->damaged) ret = FL_ERR_BAD_FILE;
    src->close(src);
    return ret;
 }
@@ -41628,6 +41645,50 @@ FLDEF int fl_convert_file(const char *in_path, const char *out_path, const fl_op
    if ((ret = fl_inbuf_open(&in, in_path)) != FL_OK) return ret;
    ret = fl_convert(&in, opt && opt->progress && !fl_is_std(in_path) ? fl_file_size(in_path) : 0, out_path, NULL, opt, &same, in_place);
    if ((ret == FL_OK || (ret == FL_ERR_CHECKSUM && !in_place)) && !fl_is_device(out_path)) fl_set_times(out_path, &t, same);
+   return ret;
+}
+
+/* A sink that drops the audio (fl_test_file). */
+static int fl_drop_start(fl_sink *s, const fl_format *f) {
+   (void)s;
+   (void)f;
+   return FL_OK;
+}
+static int fl_drop_write(fl_sink *s, const fl_i32 *pcm, int frames) {
+   (void)s;
+   (void)pcm;
+   (void)frames;
+   return FL_OK;
+}
+static int fl_drop_finish(fl_sink *s) {
+   (void)s;
+   return FL_OK;
+}
+static void fl_drop_destroy(fl_sink *s) { (void)s; }
+
+FLDEF int fl_test_file(const char *path, const fl_options *opt_in) {
+   fl_options opt;
+   fl_inbuf in;
+   fl_sink null, *sink;
+   int fmt, ret, err;
+   if (opt_in) opt = *opt_in;
+   else fl_options_init(&opt);
+   opt.strict = 1;
+   if ((ret = fl_check_options(&opt)) != FL_OK || (ret = fl_inbuf_open(&in, path)) != FL_OK) return ret;
+   memset(&null, 0, sizeof(null));
+   null.start = fl_drop_start;
+   null.write = fl_drop_write;
+   null.finish = fl_drop_finish;
+   null.destroy = fl_drop_destroy;
+   if ((ret = fmt = fl_detect_format(&in, (fl_i64)opt.search<<10)) >= 0) {
+      if (!(sink = fl_progress_wrap(&null, &opt, fmt == FL_FORMAT_WAV ? -1 : fl_is_std(path) ? 0 : fl_file_size(path), &err))) {
+         ret = err;
+      } else {
+         ret = fl_run_source(fmt, &in, &opt, 0, sink);
+         sink->destroy(sink);
+      }
+   }
+   fl_inbuf_close(&in);
    return ret;
 }
 
