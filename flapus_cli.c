@@ -174,6 +174,17 @@ static void progress(void *user, double done, double ratio) {
    fflush(stderr);
 }
 
+/* Sets ps up for the input path and, unless silent, opt->progress to show it. */
+static void progress_setup(progress_state *ps, fl_options *opt, const char *path, int silent) {
+   memset(ps, 0, sizeof(*ps));
+   ps->name = strcmp(path, "-") == 0 ? "stdin" : path;
+   ps->ratio = -1;
+   if (!silent) {
+      opt->progress = progress;
+      opt->progress_user = ps;
+   }
+}
+
 /* Options without a value, and with one (--padding takes one only if it is a number). */
 static const char *const flag_opts[] = {"-h", "--help", "-v", "--version", "-s", "--silent", "-f", "--force", "-t", "--test",
                                         "--delete-input-file", "--lax", "--no-seektable", "--discard-foreign-metadata",
@@ -582,13 +593,7 @@ static int convert_one(const char *in_path, const char *out_path, fl_options opt
       eprintf(made == -2 ? "Error: %.*s is a file, not a folder\n" : "Error: cannot create the folder %.*s\n", (int)bad, out_path);
       return 1;
    }
-   memset(&ps, 0, sizeof(ps));
-   ps.name = strcmp(in_path, "-") == 0 ? "stdin" : in_path;
-   ps.ratio = -1;
-   if (!c.silent) {
-      opt.progress = progress;
-      opt.progress_user = &ps;
-   }
+   progress_setup(&ps, &opt, in_path, c.silent);
    ret = fl_convert_file(in_path, out_path, &opt);
    if (ret != FL_OK && (ret != FL_ERR_CHECKSUM || in_place) && made > 0) fl_remove_dirs(out_path, (size_t)made);
    if (!c.silent) {
@@ -623,13 +628,7 @@ static int test_all(const char **path, int n, const fl_options *opt, cli_setting
    for (i = 0; i < n; i++) {
       fl_options o = *opt;
       progress_state ps;
-      memset(&ps, 0, sizeof(ps));
-      ps.name = strcmp(path[i], "-") == 0 ? "stdin" : path[i];
-      ps.ratio = -1;
-      if (!c.silent) {
-         o.progress = progress;
-         o.progress_user = &ps;
-      }
+      progress_setup(&ps, &o, path[i], c.silent);
       if ((ret = fl_test_file(path[i], &o)) == FL_OK) {
          if (!c.silent) eprintf("\r%s: ok              \n", ps.name);
       } else {
