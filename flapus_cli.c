@@ -47,7 +47,8 @@ static void usage(FILE *f) {
       "  Opus to Opus); WAV input needs an output.\n"
       "  Use - for stdin or stdout (stdout needs --format).\n"
       "  A missing output folder is created.\n"
-      "  Options may also follow the file names; -- ends the options.\n"
+      "  Options may also follow the file names; -- ends the options. Options with a\n"
+      "  value may also be written --name=VALUE.\n"
       "General:\n"
       "      --format F       output format: wav, flac or opus (overrides the extension)\n"
       "      --search N       look for the start of the stream up to N KB into the input,\n"
@@ -188,13 +189,13 @@ static int option_args(const char *a, const char *v) {
 }
 
 /* Splits argv into the options with their values (optv, *nopt entries) and the paths, in
-   any order. "--" ends the options; "-" is a path. Returns the number of paths (0-2), or -1
-   after an error message. */
+   any order. "--" ends the options; "-" is a path. "--name=value" is split at its first '='
+   (in argv itself). Returns the number of paths (0-2), or -1 after an error message. */
 static int split_args(int argc, char **argv, const char **optv, int *nopt, const char **path) {
    int i, k, n = 0, only_paths = 0;
    *nopt = 0;
    for (i = 1; i < argc; i++) {
-      const char *a = argv[i];
+      char *a = argv[i], *eq = a[0] == '-' && a[1] == '-' ? strchr(a, '=') : NULL;
       if (only_paths || a[0] != '-' || a[1] == 0) {
          if (n == 2) {
             eprintf("Error: more than two file names: %s\n", a);
@@ -203,6 +204,18 @@ static int split_args(int argc, char **argv, const char **optv, int *nopt, const
          path[n++] = a;
       } else if (strcmp(a, "--") == 0) {
          only_paths = 1;
+      } else if (eq) {
+         *eq = 0;
+         if ((k = option_args(a, eq+1)) < 0 || (k == 0 && strcmp(a, "--padding") != 0)) {
+            eprintf(k < 0 ? "Error: unknown option %s (see flapus --help)\n" : "Error: %s takes no value\n", a);
+            return -1;
+         }
+         if (k == 0) {
+            eprintf("Error: invalid value for --padding: %s (0 to %d)\n", eq+1, 0xFFFFFF);
+            return -1;
+         }
+         optv[(*nopt)++] = a;
+         optv[(*nopt)++] = eq+1;
       } else if ((k = option_args(a, i+1 < argc ? argv[i+1] : NULL)) < 0) {
          eprintf("Error: unknown option %s (see flapus --help)\n", a);
          return -1;
