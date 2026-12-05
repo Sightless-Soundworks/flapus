@@ -289,24 +289,19 @@ static int get_num(const char *opt, const char *s, double lo, double hi, double 
 }
 
 /* s (n bytes, no zero byte) as a new UTF-8 string: unchanged if it is UTF-8 (without a
-   byte order mark), else from the ANSI code page (Windows) or Latin-1. NULL if out of memory. */
+   byte order mark), else from the ANSI code page (Windows) or Windows-1252. NULL if out of
+   memory. */
 static char *to_utf8(const char *s, size_t n) {
-   char *u;
+   size_t used;
    if (n >= 3 && memcmp(s, "\xEF\xBB\xBF", 3) == 0) {
       s += 3;
       n -= 3;
    }
-   if (fl_is_utf8((const unsigned char*)s, n)) {
-      if ((u = (char*)malloc(n+1))) {
-         memcpy(u, s, n);
-         u[n] = 0;
-      }
-      return u;
-   }
 #ifdef _WIN32
-   {
+   if (!fl_is_utf8((const unsigned char*)s, n)) {
       int wn = MultiByteToWideChar(CP_ACP, 0, s, (int)n, NULL, 0), un;
       wchar_t *w = (wchar_t*)malloc(sizeof(wchar_t)*(wn+1));
+      char *u;
       if (!w) return NULL;
       MultiByteToWideChar(CP_ACP, 0, s, (int)n, w, wn);
       un = WideCharToMultiByte(CP_UTF8, 0, w, wn, NULL, 0, NULL, NULL);
@@ -317,22 +312,8 @@ static char *to_utf8(const char *s, size_t n) {
       free(w);
       return u;
    }
-#else
-   {
-      size_t i, k = 0;
-      if (!(u = (char*)malloc(2*n+1))) return NULL;
-      for (i = 0; i < n; i++) {
-         unsigned char c = (unsigned char)s[i];
-         if (c < 0x80) u[k++] = (char)c;
-         else {
-            u[k++] = (char)(0xC0|c>>6);
-            u[k++] = (char)(0x80|(c&0x3F));
-         }
-      }
-      u[k] = 0;
-      return u;
-   }
 #endif
+   return fl_text_utf8((const unsigned char*)s, n, 3, &used);
 }
 
 /* Reads the file at path (at most max bytes) into memory: returns it with a zero byte
@@ -407,10 +388,10 @@ static char *tag_from_file(const char *v) {
    error message. */
 static char *picture_tag(const char *spec) {
    const char *f[5], *mime;
-   size_t flen[5], n = 0, i, mlen;
+   size_t flen[5], n = 0, mlen, dlen;
    fl_u32 type = 3, dim[4] = {0, 0, 0, 0};
-   unsigned char *data = NULL, *blk = NULL;
-   char *b64 = NULL, *t = NULL, mbuf[64];
+   unsigned char *data = NULL;
+   char *t = NULL, mbuf[64];
    int k;
    for (k = 0, f[0] = spec; k < 4 && strchr(f[k], '|'); k++) {
       flen[k] = strcspn(f[k], "|");
@@ -456,10 +437,7 @@ static char *picture_tag(const char *spec) {
       return NULL;
    }
    if (!mlen) {
-      mime = n >= 8 && memcmp(data, "\x89PNG\r\n\x1a\n", 8) == 0 ? "image/png" :
-             n >= 6 && (memcmp(data, "GIF87a", 6) == 0 || memcmp(data, "GIF89a", 6) == 0) ? "image/gif" :
-             n >= 2 && memcmp(data, "\xFF\xD8", 2) == 0 ? "image/jpeg" : NULL;
-      if (!mime) {
+      if (!(mime = fl_picture_mime(data, n))) {
          eprintf("Error: unknown picture format of %s; give the MIME type in --picture\n", f[k]);
          goto done;
       }
@@ -479,36 +457,17 @@ static char *picture_tag(const char *spec) {
       eprintf("Error: a picture of type 1 (file icon) must be a 32x32 PNG\n");
       goto done;
    }
-   {
-      /* the PICTURE block: type, MIME, description, size, data */
-      size_t dlen = k == 4 ? flen[2] : 0, len = 32+mlen+dlen+n;
-      unsigned char *q;
-      if (len > 0xFFFFFF) {
-         eprintf("Error: the picture %s is too large for a FLAC metadata block (16 MB)\n", f[k]);
-         goto done;
-      }
-      if (!(q = blk = (unsigned char*)malloc(len))) goto oom;
-      fl_put_be32(q, type);
-      fl_put_be32(q+4, (fl_u32)mlen);
-      memcpy(q+8, mbuf, mlen);
-      q += 8+mlen;
-      fl_put_be32(q, (fl_u32)dlen);
-      if (dlen) memcpy(q+4, f[2], dlen);
-      q += 4+dlen;
-      for (i = 0; i < 4; i++) fl_put_be32(q+4*i, dim[i]);
-      fl_put_be32(q+16, (fl_u32)n);
-      memcpy(q+20, data, n);
-      if (!(b64 = fl_base64_encode(blk, (int)len)) || !(t = (char*)malloc(strlen(b64)+24))) goto oom;
-      strcpy(t, "METADATA_BLOCK_PICTURE=");
-      strcat(t, b64);
+   dlen = k == 4 ? flen[2] : 0;
+   if (32+mlen+dlen+n > 0xFFFFFF) {
+      eprintf("Error: the picture %s is too large for a FLAC metadata block (16 MB)\n", f[k]);
+      goto done;
    }
+   if (!(t = fl_picture_tag(type, mbuf, mlen, k == 4 ? f[2] : "", dlen, dim, data, n))) goto oom;
    goto done;
 oom:
    eprintf("Error: out of memory\n");
 done:
    free(data);
-   free(blk);
-   free(b64);
    return t;
 }
 

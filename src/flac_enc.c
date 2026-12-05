@@ -2620,9 +2620,8 @@ typedef struct {
 static int fl_cue_is_cd(int channels, int bits, int rate) { return channels <= 2 && bits == 16 && rate == 44100; }
 
 static int fl_cue_is(const char *a, const char *b) {
-   for (; *a && *b; a++, b++)
-      if ((*a >= 'a' && *a <= 'z' ? *a-32 : *a) != *b) return 0;
-   return !*a && !*b;
+   size_t n = strlen(b);
+   return fl_same_ci(a, b, n) && !a[n];
 }
 
 /* The next field of the line at *s (with quotes: a quoted one may hold spaces), ended with a

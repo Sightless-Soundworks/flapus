@@ -362,14 +362,7 @@ static int fl_source_open(int format, fl_inbuf *in, const fl_options *opt, int k
    replaces nothing. */
 static int fl_tag_replaces(const char *a, const char *b) {
    size_t n = strcspn(b, "=");
-   if (strncmp(b, "METADATA_BLOCK_PICTURE=", 23) == 0) return 0;
-   while (n-- > 0) {
-      int x = (unsigned char)*a++, y = (unsigned char)*b++;
-      if (x >= 'a' && x <= 'z') x -= 32;
-      if (y >= 'a' && y <= 'z') y -= 32;
-      if (x != y) return 0;
-   }
-   return *a == '=';
+   return strncmp(b, "METADATA_BLOCK_PICTURE=", 23) != 0 && fl_same_ci(a, b, n) && a[n] == '=';
 }
 
 /* 1 for an APPLICATION block of foreign metadata (flac's "riff", "w64 " and "aiff"). */

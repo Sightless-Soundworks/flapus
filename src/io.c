@@ -520,13 +520,8 @@ static int fl_format_add_block(fl_format *f, int type, const unsigned char *data
 
 /* Case-insensitive match of a comment field name ("NAME=" prefix). */
 static int fl_tag_is(const char *tag, const char *name) {
-   size_t i, n = strlen(name);
-   for (i = 0; i < n; i++) {
-      int a = tag[i], b = name[i];
-      if (a >= 'a' && a <= 'z') a -= 32;
-      if (a != b) return 0;
-   }
-   return tag[n] == '=';
+   size_t n = strlen(name);
+   return fl_same_ci(tag, name, n) && tag[n] == '=';
 }
 
 /* Parses a Vorbis comment block (vendor first) into f->tags. Returns 0 or -1. */
@@ -774,27 +769,22 @@ static size_t fl_id3_unsync(unsigned char *p, size_t n) {
    return k;
 }
 
-/* Adds a picture as METADATA_BLOCK_PICTURE (a base64 FLAC picture block); the size is read
-   from PNG, JPEG and GIF data, else 0, and the MIME type from the data if it is missing. */
-static int fl_add_picture_tag(fl_format *f, fl_u32 type, const char *mime, const char *desc, const unsigned char *data, size_t n) {
-   size_t ml, dl = strlen(desc), len;
-   fl_u32 dim[4] = {0, 0, 0, 0};
-   unsigned char *b, *q;
-   char *b64, *t;
-   int i, ret = -1;
-   if (!*mime || strcmp(mime, "image/jpg") == 0)
-      mime = n >= 8 && memcmp(data, "\x89PNG\r\n\x1a\n", 8) == 0 ? "image/png" :
-             n >= 6 && memcmp(data, "GIF8", 4) == 0 ? "image/gif" : "image/jpeg";
-   ml = strlen(mime);
-   len = 32+ml+dl+n;
-   fl_picture_size(mime, data, n, dim);
-   if (!(q = b = (unsigned char*)malloc(len))) return -1;
+/* The tag METADATA_BLOCK_PICTURE=base64 of a FLAC picture block: type, MIME type (ml
+   bytes), description (dl bytes), dim (width, height, depth, colors) and data (n bytes).
+   A new string, NULL if out of memory. */
+static char *fl_picture_tag(fl_u32 type, const char *mime, size_t ml, const char *desc, size_t dl, const fl_u32 *dim,
+                            const unsigned char *data, size_t n) {
+   size_t len = 32+ml+dl+n;
+   unsigned char *b = (unsigned char*)malloc(len), *q = b;
+   char *b64, *t = NULL;
+   int i;
+   if (!b) return NULL;
    fl_put_be32(q, type);
    fl_put_be32(q+4, (fl_u32)ml);
    memcpy(q+8, mime, ml);
    q += 8+ml;
    fl_put_be32(q, (fl_u32)dl);
-   memcpy(q+4, desc, dl);
+   if (dl) memcpy(q+4, desc, dl);
    q += 4+dl;
    for (i = 0; i < 4; i++) fl_put_be32(q+4*i, dim[i]);
    fl_put_be32(q+16, (fl_u32)n);
@@ -802,11 +792,24 @@ static int fl_add_picture_tag(fl_format *f, fl_u32 type, const char *mime, const
    if ((b64 = fl_base64_encode(b, (int)len)) && (t = (char*)malloc(strlen(b64)+24))) {
       strcpy(t, "METADATA_BLOCK_PICTURE=");
       strcat(t, b64);
-      ret = fl_format_add_tag(f, t, (int)strlen(t));
-      free(t);
    }
    free(b64);
    free(b);
+   return t;
+}
+
+/* Adds a picture as METADATA_BLOCK_PICTURE; the size is read from PNG, JPEG and GIF data,
+   else 0, and a missing MIME type from the data ("image/" if unknown). */
+static int fl_add_picture_tag(fl_format *f, fl_u32 type, const char *mime, const char *desc, const unsigned char *data, size_t n) {
+   fl_u32 dim[4] = {0, 0, 0, 0};
+   char *t;
+   int ret;
+   if (!*mime) mime = fl_picture_mime(data, n) ? fl_picture_mime(data, n) : "image/";
+   else if (strcmp(mime, "image/jpg") == 0) mime = "image/jpeg";
+   fl_picture_size(mime, data, n, dim);
+   if (!(t = fl_picture_tag(type, mime, strlen(mime), desc, strlen(desc), dim, data, n))) return -1;
+   ret = fl_format_add_tag(f, t, (int)strlen(t));
+   free(t);
    return ret;
 }
 

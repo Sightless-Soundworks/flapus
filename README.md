@@ -182,7 +182,7 @@ file it links to, so the links stay. A device or pipe, such as `/dev/null`, a FI
   that name.
 - `--tag-from-file NAME=FILE` adds a tag with the contents of FILE (such as lyrics). A
   UTF-8 byte order mark is left out; a file that is not UTF-8 is read as the ANSI code page
-  on Windows and as Latin-1 elsewhere.
+  on Windows and as Windows-1252 elsewhere.
 - `--picture SPEC` adds a picture, with SPEC as with flac: just the file (a front cover,
   type 3), or `TYPE|MIME|DESCRIPTION|WIDTHxHEIGHTxDEPTH[/COLORS]|FILE`, where every field
   but FILE may be empty. The MIME type and the size are read from PNG, JPEG and GIF files.

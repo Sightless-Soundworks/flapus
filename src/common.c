@@ -412,6 +412,26 @@ static int fl_is_utf8(const unsigned char *s, size_t n) {
    return 1;
 }
 
+/* 1 if the first n bytes of a and b are the same but for the case of ASCII letters (b has
+   no zero byte among them). */
+static int fl_same_ci(const char *a, const char *b, size_t n) {
+   size_t i;
+   for (i = 0; i < n; i++) {
+      int x = (unsigned char)a[i], y = (unsigned char)b[i];
+      if (x >= 'a' && x <= 'z') x -= 32;
+      if (y >= 'a' && y <= 'z') y -= 32;
+      if (x != y) return 0;
+   }
+   return 1;
+}
+
+/* "image/png", "image/gif" or "image/jpeg" from the first bytes of a picture, else NULL. */
+static const char *fl_picture_mime(const unsigned char *p, size_t n) {
+   return n >= 8 && memcmp(p, "\x89PNG\r\n\x1a\n", 8) == 0 ? "image/png" :
+          n >= 6 && (memcmp(p, "GIF87a", 6) == 0 || memcmp(p, "GIF89a", 6) == 0) ? "image/gif" :
+          n >= 2 && memcmp(p, "\xFF\xD8", 2) == 0 ? "image/jpeg" : NULL;
+}
+
 /* Width, height, depth and colors of a PNG, JPEG or GIF picture, as flac reads them.
    Returns 0 if they cannot be read. */
 static int fl_picture_size(const char *mime, const unsigned char *p, size_t n, fl_u32 *dim) {
