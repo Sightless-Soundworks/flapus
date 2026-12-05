@@ -40592,18 +40592,26 @@ static void fl_apply_downmix(const float *m, const float *in, float *out, int n,
       }
 }
 
-/* strtod as in the C locale: tags use '.' whatever locale the program has set. */
+/* strtod as in the C locale: tags use '.' whatever locale the program has set. NaN and
+   infinity count as unparsable (0), as they would give a gain of +-128 dB. */
 static double fl_strtod_c(const char *s, char **end) {
    const char *dp = localeconv()->decimal_point;
    char buf[64], *e;
    size_t i;
    double v;
-   if (!dp[0] || dp[1] || dp[0] == '.') return strtod(s, end);
-   /* swap '.' and the locale's point, so strtod stops where it would in the C locale */
-   for (i = 0; i+1 < sizeof(buf) && s[i]; i++) buf[i] = s[i] == '.' ? dp[0] : s[i] == dp[0] ? '.' : s[i];
-   buf[i] = 0;
-   v = strtod(buf, &e);
-   *end = (char*)s+(e-buf);
+   if (!dp[0] || dp[1] || dp[0] == '.') {
+      v = strtod(s, end);
+   } else {
+      /* swap '.' and the locale's point, so strtod stops where it would in the C locale */
+      for (i = 0; i+1 < sizeof(buf) && s[i]; i++) buf[i] = s[i] == '.' ? dp[0] : s[i] == dp[0] ? '.' : s[i];
+      buf[i] = 0;
+      v = strtod(buf, &e);
+      *end = (char*)s+(e-buf);
+   }
+   if (v-v != 0) {
+      *end = (char*)s;
+      v = 0;
+   }
    return v;
 }
 
