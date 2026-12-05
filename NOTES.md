@@ -42,8 +42,8 @@ exe holds these magic strings in its data; the bytes before the stream are skipp
   the first pass (granule and offset of every page that ends a packet group), restarting
   80 ms early with a new decoder and a resampler that starts on a whole output sample.
 - **Sinks**: WAV, FLAC and Opus, plus a memory sink for `fl_read_audio`.
-- **Metadata**: `fl_run_source` gives the sink the source's tags and blocks
-  (`fl_sink_meta`). Foreign metadata travels as APPLICATION
+- **Metadata**: `fl_run_source` gives the sink the source's tags with those of
+  `fl_options.tags` merged in (`fl_sink_meta`). Foreign metadata travels as APPLICATION
   blocks in `fl_format.blocks`, in flac's layout: the WAV source adds one block per chunk
   (`fl_wav_keep`; the chunks after the samples by seeking past them), the FLAC sink writes
   them like any kept block, and the WAV sink puts the "riff" chunks back around its own

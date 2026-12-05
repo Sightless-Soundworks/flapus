@@ -65,6 +65,12 @@ static void usage(FILE *f) {
       "  -s, --silent         no progress display\n"
       "  -v, --version        show the version and how this build was made\n"
       "      --delete-input-file  delete the input file after a successful conversion\n"
+      "Tags (FLAC and Opus output; they replace the input's tags of the same name):\n"
+      "  -T, --tag NAME=VALUE  add a tag; an empty VALUE only removes the input's NAME tags\n"
+      "      --tag-from-file NAME=FILE  add a tag with the contents of FILE\n"
+      "      --picture SPEC   add a picture: FILE (front cover), or as with flac\n"
+      "                       TYPE|MIME|DESCRIPTION|WIDTHxHEIGHTxDEPTH[/COLORS]|FILE\n"
+      "                       (empty TYPE: front cover; empty MIME and size: from FILE)\n"
       "FLAC output:\n"
       "      --level N        0 (fastest) .. 8 (smallest), default 5\n"
       "  -V, --verify         decode every frame again and compare it with the input\n"
@@ -167,7 +173,7 @@ static const char *const flag_opts[] = {"-h", "--help", "-v", "--version", "-s",
                                         "--downmix-mono", "--downmix-stereo", NULL};
 static const char *const value_opts[] = {"--format", "--level", "--threads", "--rate", "--bits", "--bitrate", "--comp",
                                          "--framesize", "--quality", "--expect-loss", "--padding", "--serial", "--search",
-                                         NULL};
+                                         "-T", "--tag", "--tag-from-file", "--picture", NULL};
 
 /* How many arguments option a takes, 0 or 1 (v: the next argument or NULL), or -1 if a
    is not an option. */
@@ -264,20 +270,324 @@ static int get_num(const char *opt, const char *s, double lo, double hi, double 
    return 1;
 }
 
+/* 1 if s (n bytes) is valid UTF-8. */
+static int is_utf8(const unsigned char *s, size_t n) {
+   size_t i = 0, k;
+   while (i < n) {
+      unsigned c = s[i], more = c < 0x80 ? 0 : c >= 0xC2 && c < 0xE0 ? 1 : c >= 0xE0 && c < 0xF0 ? 2 : c >= 0xF0 && c < 0xF5 ? 3 : 4;
+      fl_u32 v = c&(0x3F>>more);
+      if (more == 4 || i+more >= n+(more == 0)) return 0;
+      for (k = 1; k <= more; k++) {
+         if ((s[i+k]&0xC0) != 0x80) return 0;
+         v = v<<6|(s[i+k]&0x3F);
+      }
+      /* overlong, surrogate or above U+10FFFF */
+      if ((more == 2 && (v < 0x800 || (v >= 0xD800 && v < 0xE000))) || (more == 3 && (v < 0x10000 || v > 0x10FFFF))) return 0;
+      i += more+1;
+   }
+   return 1;
+}
+
+/* s (n bytes, no zero byte) as a new UTF-8 string: unchanged if it is UTF-8 (without a
+   byte order mark), else from the ANSI code page (Windows) or Latin-1. NULL if out of memory. */
+static char *to_utf8(const char *s, size_t n) {
+   char *u;
+   if (n >= 3 && memcmp(s, "\xEF\xBB\xBF", 3) == 0) {
+      s += 3;
+      n -= 3;
+   }
+   if (is_utf8((const unsigned char*)s, n)) {
+      if ((u = (char*)malloc(n+1))) {
+         memcpy(u, s, n);
+         u[n] = 0;
+      }
+      return u;
+   }
+#ifdef _WIN32
+   {
+      int wn = MultiByteToWideChar(CP_ACP, 0, s, (int)n, NULL, 0), un;
+      wchar_t *w = (wchar_t*)malloc(sizeof(wchar_t)*(wn+1));
+      if (!w) return NULL;
+      MultiByteToWideChar(CP_ACP, 0, s, (int)n, w, wn);
+      un = WideCharToMultiByte(CP_UTF8, 0, w, wn, NULL, 0, NULL, NULL);
+      if ((u = (char*)malloc(un+1))) {
+         WideCharToMultiByte(CP_UTF8, 0, w, wn, u, un, NULL, NULL);
+         u[un] = 0;
+      }
+      free(w);
+      return u;
+   }
+#else
+   {
+      size_t i, k = 0;
+      if (!(u = (char*)malloc(2*n+1))) return NULL;
+      for (i = 0; i < n; i++) {
+         unsigned char c = (unsigned char)s[i];
+         if (c < 0x80) u[k++] = (char)c;
+         else {
+            u[k++] = (char)(0xC0|c>>6);
+            u[k++] = (char)(0x80|(c&0x3F));
+         }
+      }
+      u[k] = 0;
+      return u;
+   }
+#endif
+}
+
+/* Reads the file at path (at most max bytes) into memory: returns it with a zero byte
+   after it and its length in *len, or NULL after an error message. */
+static unsigned char *read_file(const char *path, size_t max, size_t *len, const char *what) {
+   FILE *f = fl_is_std(path) ? NULL : fl_fopen(path, "rb");
+   unsigned char *b = NULL, *nb = NULL;
+   size_t cap = 0, n = 0, r = 1;
+   if (!f) {
+      eprintf("Error: cannot open the %s %s\n", what, path);
+      return NULL;
+   }
+   while (r > 0 && n <= max) {
+      if (n == cap) {
+         cap = cap ? 2*cap : 65536;
+         if (!(nb = (unsigned char*)realloc(b, cap+1))) break;
+         b = nb;
+      }
+      n += r = fread(b+n, 1, cap-n, f);
+   }
+   if (!nb) eprintf("Error: out of memory\n");
+   else if (ferror(f)) eprintf("Error: cannot read the %s %s\n", what, path);
+   else if (n > max) eprintf("Error: the %s %s is too large (at most %lu bytes)\n", what, path, (unsigned long)max);
+   else {
+      fclose(f);
+      b[n] = 0;
+      *len = n;
+      return b;
+   }
+   fclose(f);
+   free(b);
+   return NULL;
+}
+
+/* -T NAME=VALUE: the tag in UTF-8 (a new string), or NULL after an error message. */
+static char *make_tag(const char *opt, const char *v) {
+   char *t;
+   if (!fl_tag_valid(v)) {
+      eprintf("Error: invalid value for %s: %s (NAME=VALUE; the name in ASCII without '=')\n", opt, v);
+      return NULL;
+   }
+   if (!(t = to_utf8(v, strlen(v)))) eprintf("Error: out of memory\n");
+   return t;
+}
+
+/* --tag-from-file NAME=FILE: "NAME=" and the contents of FILE, or NULL after an error message. */
+static char *tag_from_file(const char *v) {
+   size_t name, n;
+   unsigned char *b;
+   char *u, *t = NULL;
+   if (!fl_tag_valid(v)) {
+      eprintf("Error: invalid value for --tag-from-file: %s (NAME=FILE)\n", v);
+      return NULL;
+   }
+   name = strcspn(v, "=")+1;
+   if (!(b = read_file(v+name, 0xFFFFFF, &n, "tag file"))) return NULL;
+   if (strlen((const char*)b) != n) eprintf("Error: the tag file %s contains a zero byte\n", v+name);
+   else if (!(u = to_utf8((const char*)b, n))) eprintf("Error: out of memory\n");
+   else {
+      if ((t = (char*)malloc(name+strlen(u)+1))) {
+         memcpy(t, v, name);
+         strcpy(t+name, u);
+      } else eprintf("Error: out of memory\n");
+      free(u);
+   }
+   free(b);
+   return t;
+}
+
+static fl_u32 get_be32(const unsigned char *p) { return (fl_u32)p[0]<<24|(fl_u32)p[1]<<16|(fl_u32)p[2]<<8|p[3]; }
+static void put_be32(unsigned char *p, fl_u32 v) { p[0] = (unsigned char)(v>>24); p[1] = (unsigned char)(v>>16); p[2] = (unsigned char)(v>>8); p[3] = (unsigned char)v; }
+
+/* Width, height, depth and colors of a PNG, JPEG or GIF picture, as flac reads them.
+   Returns 0 if they cannot be read. */
+static int picture_size(const char *mime, const unsigned char *p, size_t n, fl_u32 *dim) {
+   size_t i;
+   if (strcmp(mime, "image/png") == 0) {
+      int palette = 0;
+      for (i = 8; n >= 8 && i+12 < n; ) {
+         fl_u32 len = get_be32(p+i);
+         if (len > n-i-12) return 0;
+         if (memcmp(p+i+4, "IHDR", 4) == 0 && len == 13) {
+            static const int samples[7] = {1, 0, 3, 0, 2, 0, 4};
+            dim[0] = get_be32(p+i+8);
+            dim[1] = get_be32(p+i+12);
+            if (p[i+17] == 3) {
+               /* palette: 8 bits per sample, colors from PLTE */
+               dim[2] = 24;
+               palette = 1;
+            } else {
+               dim[2] = p[i+17] < 7 ? p[i+16]*samples[p[i+17]] : 0;
+               dim[3] = 0;
+               return 1;
+            }
+         } else if (palette && memcmp(p+i+4, "PLTE", 4) == 0) {
+            dim[3] = len/3;
+            return 1;
+         }
+         i += 12+len;
+      }
+   } else if (strcmp(mime, "image/jpeg") == 0) {
+      for (i = 2; n >= 2 && i < n; ) {
+         size_t len;
+         while (i < n && p[i] != 0xFF) i++;
+         while (i < n && p[i] == 0xFF) i++;
+         if (i+2 >= n || p[i] == 0xDA || p[i] == 0xD9) return 0;
+         len = (size_t)p[i+1]<<8|p[i+2];
+         if (memchr("\xC0\xC1\xC2\xC3\xC5\xC6\xC7\xC9\xCA\xCB\xCD\xCE\xCF", p[i], 13)) {
+            /* start of frame */
+            if (len < 8 || len > n-i-1) return 0;
+            dim[0] = (fl_u32)p[i+6]<<8|p[i+7];
+            dim[1] = (fl_u32)p[i+4]<<8|p[i+5];
+            dim[2] = (fl_u32)p[i+3]*p[i+8];
+            dim[3] = 0;
+            return 1;
+         }
+         if (len < 2 || len > n-i-1) return 0;
+         i += 1+len;
+      }
+   } else if (strcmp(mime, "image/gif") == 0 && n >= 14) {
+      dim[0] = p[6]|p[7]<<8;
+      dim[1] = p[8]|p[9]<<8;
+      dim[2] = 24;
+      dim[3] = 1u<<((p[10]&7)+1);
+      return 1;
+   }
+   return 0;
+}
+
+/* --picture SPEC, as with flac: FILE, or TYPE|MIME|DESCRIPTION|WIDTHxHEIGHTxDEPTH[/COLORS]|FILE
+   (MIME "-->": FILE is a URL). Returns the METADATA_BLOCK_PICTURE tag, or NULL after an
+   error message. */
+static char *picture_tag(const char *spec) {
+   const char *f[5], *mime;
+   size_t flen[5], n = 0, i, mlen;
+   fl_u32 type = 3, dim[4] = {0, 0, 0, 0};
+   unsigned char *data = NULL, *blk = NULL;
+   char *b64 = NULL, *t = NULL, mbuf[64];
+   int k;
+   for (k = 0, f[0] = spec; k < 4 && strchr(f[k], '|'); k++) {
+      flen[k] = strcspn(f[k], "|");
+      f[k+1] = f[k]+flen[k]+1;
+   }
+   if (k != 0 && k != 4) {
+      eprintf("Error: invalid value for --picture: %s (FILE or TYPE|MIME|DESCRIPTION|WxHxDEPTH[/COLORS]|FILE)\n", spec);
+      return NULL;
+   }
+   if (k == 4) {
+      if (flen[0]) {
+         char *end;
+         unsigned long v = strtoul(f[0], &end, 10);
+         if (end != f[0]+flen[0] || v > 20 || f[0][0] < '0' || f[0][0] > '9') {
+            eprintf("Error: invalid picture type in --picture: %.*s (0 to 20)\n", (int)flen[0], f[0]);
+            return NULL;
+         }
+         type = (fl_u32)v;
+      }
+      if (flen[3]) {
+         /* WIDTHxHEIGHTxDEPTH[/COLORS] */
+         const char *p = f[3];
+         int part;
+         for (part = 0; part < 4 && p < f[3]+flen[3]; part++) {
+            char *end;
+            dim[part] = (fl_u32)strtoul(p, &end, 10);
+            if (end == p || (part < 2 && *end != 'x') || (part == 2 && end != f[3]+flen[3] && *end != '/')) break;
+            p = end+1;
+         }
+         if (p != f[3]+flen[3]+1 || part < 3) {
+            eprintf("Error: invalid picture size in --picture: %.*s (WIDTHxHEIGHTxDEPTH[/COLORS])\n", (int)flen[3], f[3]);
+            return NULL;
+         }
+      }
+   }
+   mime = k == 4 && flen[1] ? f[1] : "";
+   mlen = k == 4 ? flen[1] : 0;
+   if (mlen == 3 && memcmp(mime, "-->", 3) == 0) {
+      n = strlen(f[k]);
+      if (!(data = (unsigned char*)malloc(n+1))) goto oom;
+      memcpy(data, f[k], n+1);
+   } else if (!(data = read_file(f[k], 0xFFFFFF, &n, "picture"))) {
+      return NULL;
+   }
+   if (!mlen) {
+      mime = n >= 8 && memcmp(data, "\x89PNG\r\n\x1a\n", 8) == 0 ? "image/png" :
+             n >= 6 && (memcmp(data, "GIF87a", 6) == 0 || memcmp(data, "GIF89a", 6) == 0) ? "image/gif" :
+             n >= 2 && memcmp(data, "\xFF\xD8", 2) == 0 ? "image/jpeg" : NULL;
+      if (!mime) {
+         eprintf("Error: unknown picture format of %s; give the MIME type in --picture\n", f[k]);
+         goto done;
+      }
+      mlen = strlen(mime);
+   }
+   if (mlen >= sizeof(mbuf)) {
+      eprintf("Error: the MIME type in --picture is too long\n");
+      goto done;
+   }
+   memcpy(mbuf, mime, mlen);
+   mbuf[mlen] = 0;
+   if ((!dim[0] || !dim[1] || !dim[2]) && (strcmp(mbuf, "-->") == 0 || !picture_size(mbuf, data, n, dim))) {
+      eprintf("Error: cannot read the size of the picture %s; give it in --picture\n", f[k]);
+      goto done;
+   }
+   if (type == 1 && (dim[0] != 32 || dim[1] != 32 || (strcmp(mbuf, "image/png") != 0 && strcmp(mbuf, "-->") != 0))) {
+      eprintf("Error: a picture of type 1 (file icon) must be a 32x32 PNG\n");
+      goto done;
+   }
+   {
+      /* the PICTURE block: type, MIME, description, size, data */
+      size_t dlen = k == 4 ? flen[2] : 0, len = 32+mlen+dlen+n;
+      unsigned char *q;
+      if (len > 0xFFFFFF) {
+         eprintf("Error: the picture %s is too large for a FLAC metadata block (16 MB)\n", f[k]);
+         goto done;
+      }
+      if (!(q = blk = (unsigned char*)malloc(len))) goto oom;
+      put_be32(q, type);
+      put_be32(q+4, (fl_u32)mlen);
+      memcpy(q+8, mbuf, mlen);
+      q += 8+mlen;
+      put_be32(q, (fl_u32)dlen);
+      if (dlen) memcpy(q+4, f[2], dlen);
+      q += 4+dlen;
+      for (i = 0; i < 4; i++) put_be32(q+4*i, dim[i]);
+      put_be32(q+16, (fl_u32)n);
+      memcpy(q+20, data, n);
+      if (!(b64 = fl_base64_encode(blk, (int)len)) || !(t = (char*)malloc(strlen(b64)+24))) goto oom;
+      strcpy(t, "METADATA_BLOCK_PICTURE=");
+      strcat(t, b64);
+   }
+   goto done;
+oom:
+   eprintf("Error: out of memory\n");
+done:
+   free(data);
+   free(blk);
+   free(b64);
+   return t;
+}
+
 static int run(int argc, char **argv) {
    fl_options opt;
    static char opts[256];
    progress_state ps;
    int i, ret, paths, last, silent = 0, force = 0, delete_input = 0, padding_on = 0, to_stdout, in_place;
-   const char *in_path, *out_path, *path[2], **optv;
+   const char *in_path, *out_path, *path[2], **optv, **tags;
    long made = 0;
    double d;
    if (argc < 2) {
       usage(stderr);
       return 1;
    }
-   if (!(optv = (const char**)malloc(sizeof(*optv)*argc)) || (paths = split_args(argc, argv, optv, &last, path)) < 0) return 1;
+   if (!(optv = (const char**)malloc(sizeof(*optv)*argc)) || !(tags = (const char**)malloc(sizeof(*tags)*argc)) ||
+       (paths = split_args(argc, argv, optv, &last, path)) < 0) return 1;
    fl_options_init(&opt);
+   opt.tags = tags;
    opt.keep_time = 1;  /* like flac */
    opt.threads = 0;  /* the command line tool uses every CPU (the library default is 1) */
    for (i = 0; i < last; i++) {
@@ -397,13 +707,20 @@ static int run(int argc, char **argv) {
             ok = 0;
          }
          opt.serialno = (long long)d;
+      } else if (strcmp(a, "-T") == 0 || strcmp(a, "--tag") == 0 || strcmp(a, "--tag-from-file") == 0 ||
+                 strcmp(a, "--picture") == 0) {
+         char *t = strcmp(a, "--picture") == 0 ? picture_tag(v) : strcmp(a, "--tag-from-file") == 0 ? tag_from_file(v) :
+                   make_tag(a, v);
+         if (t) tags[opt.ntags++] = t;
+         ok = t != NULL;
       }
       if (!ok) return 1;
       if (takes) {
          /* as in opusenc, only options that shape the encoding */
          if (strcmp(a, "--level") != 0 && strcmp(a, "--threads") != 0 && strcmp(a, "--rate") != 0 &&
              strcmp(a, "--bits") != 0 && strcmp(a, "--format") != 0 && strcmp(a, "--padding") != 0 &&
-             strcmp(a, "--serial") != 0 && strcmp(a, "--search") != 0)
+             strcmp(a, "--serial") != 0 && strcmp(a, "--search") != 0 && strcmp(a, "-T") != 0 &&
+             strcmp(a, "--tag") != 0 && strcmp(a, "--tag-from-file") != 0 && strcmp(a, "--picture") != 0)
             note(opts, sizeof(opts), a, v);
          i++;
       }

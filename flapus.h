@@ -129,6 +129,11 @@ typedef struct {
                           PADDING block), 0 (default) = none */
    int remove_tags;    /* FLAC and Opus output: 1 = leave out the input's tags and pictures (also
                           ReplayGain), 0 (default) = keep them */
+   const char *const *tags; /* FLAC and Opus output: ntags Vorbis comments "NAME=value" to add
+                          (UTF-8). Each replaces the input's tags of the same name; one with an
+                          empty value only removes them. METADATA_BLOCK_PICTURE=base64 adds a
+                          picture. NULL (default) = none */
+   int ntags;
    int discard_foreign; /* 1 = leave out foreign metadata, 0 (default) = keep it: the chunks of a
                           WAV file besides "fmt " and "data", stored in FLAC output as APPLICATION
                           blocks "riff" (Wave64: "w64 ") as flac --keep-foreign-metadata does, and
@@ -33601,9 +33606,17 @@ FLDEF int fl_opus_ms_decode_float(fl_opus_ms_decoder *dec, const unsigned char *
 /* ======== io.c ======== */
 /* ---- Audio pipeline: stream format, sinks, tags, WAV input/output, MD5, base64 ---- */
 
+/* 1 if t is "NAME=value" with a valid Vorbis comment field name (0x20-0x7D except '='). */
+static int fl_tag_valid(const char *t) {
+   const char *p = t;
+   if (!t) return 0;
+   while (*p && *p != '=' && *p >= 0x20 && *p <= 0x7D) p++;
+   return p > t && *p == '=';
+}
+
 /* FL_OK if every option is in range, else FL_ERR_BAD_ARG. */
 static int fl_check_options(const fl_options *o) {
-   int fs = o->frame_ms_x10;
+   int fs = o->frame_ms_x10, i;
    if (o->format < 0 || o->format > FL_FORMAT_OPUS) return FL_ERR_BAD_ARG;
    if (o->rate != 0 && (o->rate < 8000 || o->rate > 192000)) return FL_ERR_BAD_ARG;
    if ((o->bits && o->bits != 16 && o->bits != 24 && o->bits != 32) || (o->as_float & ~1)) return FL_ERR_BAD_ARG;
@@ -33618,6 +33631,9 @@ static int fl_check_options(const fl_options *o) {
    if (o->signal < 0 || o->signal > 2 || o->expect_loss < 0 || o->expect_loss > 100) return FL_ERR_BAD_ARG;
    if (o->downmix < 0 || o->downmix > 2 || o->padding < 0 || o->padding > 0xFFFFFF) return FL_ERR_BAD_ARG;
    if ((o->flac_seektable|o->flac_verify|o->keep_time|o->remove_tags|o->discard_foreign) & ~1) return FL_ERR_BAD_ARG;
+   if (o->ntags < 0 || (o->ntags && !o->tags)) return FL_ERR_BAD_ARG;
+   for (i = 0; i < o->ntags; i++)
+      if (!fl_tag_valid(o->tags[i])) return FL_ERR_BAD_ARG;
    if (o->serialno < -1 || o->serialno > 4294967295LL || o->search < 0 || o->search > 1<<30) return FL_ERR_BAD_ARG;
    return FL_OK;
 }
@@ -41303,22 +41319,41 @@ static int fl_source_open(int format, fl_inbuf *in, const fl_options *opt, int k
    return fl_opus_open(in, opt, src);
 }
 
+/* 1 if a and b have the same field name, so that b (from opt->tags) replaces a; a picture
+   replaces nothing. */
+static int fl_tag_replaces(const char *a, const char *b) {
+   size_t n = strcspn(b, "=");
+   if (strncmp(b, "METADATA_BLOCK_PICTURE=", 23) == 0) return 0;
+   while (n-- > 0) {
+      int x = (unsigned char)*a++, y = (unsigned char)*b++;
+      if (x >= 'a' && x <= 'z') x -= 32;
+      if (y >= 'a' && y <= 'z') y -= 32;
+      if (x != y) return 0;
+   }
+   return *a == '=';
+}
+
 /* 1 for an APPLICATION block of foreign metadata (flac's "riff", "w64 " and "aiff"). */
 static int fl_is_foreign(const fl_block *b) {
    return b->type == 2 && b->len >= 4 && (memcmp(b->data, "riff", 4) == 0 || memcmp(b->data, "w64 ", 4) == 0 ||
                                           memcmp(b->data, "aiff", 4) == 0);
 }
 
-/* Sets f->tags and f->blocks to what the sink gets from src (new arrays of pointers into src,
-   free them): the input's tags unless opt->remove_tags; the blocks, the foreign ones only
-   with keep. */
+/* Sets f->tags and f->blocks to what the sink gets from src (new arrays of pointers into src
+   and opt->tags, free them): the input's tags unless opt->remove_tags, without those that
+   opt->tags replace, then opt->tags with a value; the blocks, the foreign ones only with keep. */
 static int fl_sink_meta(const fl_format *src, const fl_options *opt, int keep, fl_format *f) {
-   int i;
-   f->tags = (char**)malloc(sizeof(char*)*(src->ntags+1));
+   int i, j;
+   f->tags = (char**)malloc(sizeof(char*)*(src->ntags+opt->ntags+1));
    f->blocks = (fl_block*)malloc(sizeof(fl_block)*(src->nblocks+1));
    f->ntags = f->nblocks = 0;
    if (!f->tags || !f->blocks) return FL_ERR_ALLOC;
-   for (i = 0; i < src->ntags && !opt->remove_tags; i++) f->tags[f->ntags++] = src->tags[i];
+   for (i = 0; i < src->ntags && !opt->remove_tags; i++) {
+      for (j = 0; j < opt->ntags && !fl_tag_replaces(src->tags[i], opt->tags[j]); j++);
+      if (j == opt->ntags) f->tags[f->ntags++] = src->tags[i];
+   }
+   for (j = 0; j < opt->ntags; j++)
+      if (opt->tags[j][strcspn(opt->tags[j], "=")+1]) f->tags[f->ntags++] = (char*)opt->tags[j];
    for (i = 0; i < src->nblocks; i++)
       if (keep || !fl_is_foreign(&src->blocks[i])) f->blocks[f->nblocks++] = src->blocks[i];
    return FL_OK;
@@ -41627,7 +41662,7 @@ struct fl_writer {
 static fl_writer *fl_writer_create(const char *path, const fl_io *io, const fl_info *info, const fl_options *opt_in, int *error) {
    fl_options opt;
    fl_writer *w;
-   fl_format f;
+   fl_format f, none;
    int fmt, err = FL_ERR_BAD_ARG;
    if (error) *error = FL_ERR_BAD_ARG;
    if (opt_in) opt = *opt_in;
@@ -41659,7 +41694,12 @@ static fl_writer *fl_writer_create(const char *path, const fl_io *io, const fl_i
    f.bits = f.container_bits = info->bits;
    f.is_float = info->is_float;
    f.frames = info->frames;
-   if ((err = w->sink->start(w->sink, &f)) != FL_OK) goto fail;
+   /* opt->tags are the only tags */
+   fl_format_init(&none);
+   if ((err = fl_sink_meta(&none, &opt, 0, &f)) == FL_OK) err = w->sink->start(w->sink, &f);
+   free(f.tags);
+   free(f.blocks);
+   if (err != FL_OK) goto fail;
    if (error) *error = FL_OK;
    return w;
 fail:

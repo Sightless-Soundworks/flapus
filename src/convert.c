@@ -358,22 +358,41 @@ static int fl_source_open(int format, fl_inbuf *in, const fl_options *opt, int k
    return fl_opus_open(in, opt, src);
 }
 
+/* 1 if a and b have the same field name, so that b (from opt->tags) replaces a; a picture
+   replaces nothing. */
+static int fl_tag_replaces(const char *a, const char *b) {
+   size_t n = strcspn(b, "=");
+   if (strncmp(b, "METADATA_BLOCK_PICTURE=", 23) == 0) return 0;
+   while (n-- > 0) {
+      int x = (unsigned char)*a++, y = (unsigned char)*b++;
+      if (x >= 'a' && x <= 'z') x -= 32;
+      if (y >= 'a' && y <= 'z') y -= 32;
+      if (x != y) return 0;
+   }
+   return *a == '=';
+}
+
 /* 1 for an APPLICATION block of foreign metadata (flac's "riff", "w64 " and "aiff"). */
 static int fl_is_foreign(const fl_block *b) {
    return b->type == 2 && b->len >= 4 && (memcmp(b->data, "riff", 4) == 0 || memcmp(b->data, "w64 ", 4) == 0 ||
                                           memcmp(b->data, "aiff", 4) == 0);
 }
 
-/* Sets f->tags and f->blocks to what the sink gets from src (new arrays of pointers into src,
-   free them): the input's tags unless opt->remove_tags; the blocks, the foreign ones only
-   with keep. */
+/* Sets f->tags and f->blocks to what the sink gets from src (new arrays of pointers into src
+   and opt->tags, free them): the input's tags unless opt->remove_tags, without those that
+   opt->tags replace, then opt->tags with a value; the blocks, the foreign ones only with keep. */
 static int fl_sink_meta(const fl_format *src, const fl_options *opt, int keep, fl_format *f) {
-   int i;
-   f->tags = (char**)malloc(sizeof(char*)*(src->ntags+1));
+   int i, j;
+   f->tags = (char**)malloc(sizeof(char*)*(src->ntags+opt->ntags+1));
    f->blocks = (fl_block*)malloc(sizeof(fl_block)*(src->nblocks+1));
    f->ntags = f->nblocks = 0;
    if (!f->tags || !f->blocks) return FL_ERR_ALLOC;
-   for (i = 0; i < src->ntags && !opt->remove_tags; i++) f->tags[f->ntags++] = src->tags[i];
+   for (i = 0; i < src->ntags && !opt->remove_tags; i++) {
+      for (j = 0; j < opt->ntags && !fl_tag_replaces(src->tags[i], opt->tags[j]); j++);
+      if (j == opt->ntags) f->tags[f->ntags++] = src->tags[i];
+   }
+   for (j = 0; j < opt->ntags; j++)
+      if (opt->tags[j][strcspn(opt->tags[j], "=")+1]) f->tags[f->ntags++] = (char*)opt->tags[j];
    for (i = 0; i < src->nblocks; i++)
       if (keep || !fl_is_foreign(&src->blocks[i])) f->blocks[f->nblocks++] = src->blocks[i];
    return FL_OK;
@@ -682,7 +701,7 @@ struct fl_writer {
 static fl_writer *fl_writer_create(const char *path, const fl_io *io, const fl_info *info, const fl_options *opt_in, int *error) {
    fl_options opt;
    fl_writer *w;
-   fl_format f;
+   fl_format f, none;
    int fmt, err = FL_ERR_BAD_ARG;
    if (error) *error = FL_ERR_BAD_ARG;
    if (opt_in) opt = *opt_in;
@@ -714,7 +733,12 @@ static fl_writer *fl_writer_create(const char *path, const fl_io *io, const fl_i
    f.bits = f.container_bits = info->bits;
    f.is_float = info->is_float;
    f.frames = info->frames;
-   if ((err = w->sink->start(w->sink, &f)) != FL_OK) goto fail;
+   /* opt->tags are the only tags */
+   fl_format_init(&none);
+   if ((err = fl_sink_meta(&none, &opt, 0, &f)) == FL_OK) err = w->sink->start(w->sink, &f);
+   free(f.tags);
+   free(f.blocks);
+   if (err != FL_OK) goto fail;
    if (error) *error = FL_OK;
    return w;
 fail:

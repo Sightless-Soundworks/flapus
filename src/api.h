@@ -129,6 +129,11 @@ typedef struct {
                           PADDING block), 0 (default) = none */
    int remove_tags;    /* FLAC and Opus output: 1 = leave out the input's tags and pictures (also
                           ReplayGain), 0 (default) = keep them */
+   const char *const *tags; /* FLAC and Opus output: ntags Vorbis comments "NAME=value" to add
+                          (UTF-8). Each replaces the input's tags of the same name; one with an
+                          empty value only removes them. METADATA_BLOCK_PICTURE=base64 adds a
+                          picture. NULL (default) = none */
+   int ntags;
    int discard_foreign; /* 1 = leave out foreign metadata, 0 (default) = keep it: the chunks of a
                           WAV file besides "fmt " and "data", stored in FLAC output as APPLICATION
                           blocks "riff" (Wave64: "w64 ") as flac --keep-foreign-metadata does, and

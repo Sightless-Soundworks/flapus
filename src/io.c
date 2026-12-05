@@ -1,8 +1,16 @@
 /* ---- Audio pipeline: stream format, sinks, tags, WAV input/output, MD5, base64 ---- */
 
+/* 1 if t is "NAME=value" with a valid Vorbis comment field name (0x20-0x7D except '='). */
+static int fl_tag_valid(const char *t) {
+   const char *p = t;
+   if (!t) return 0;
+   while (*p && *p != '=' && *p >= 0x20 && *p <= 0x7D) p++;
+   return p > t && *p == '=';
+}
+
 /* FL_OK if every option is in range, else FL_ERR_BAD_ARG. */
 static int fl_check_options(const fl_options *o) {
-   int fs = o->frame_ms_x10;
+   int fs = o->frame_ms_x10, i;
    if (o->format < 0 || o->format > FL_FORMAT_OPUS) return FL_ERR_BAD_ARG;
    if (o->rate != 0 && (o->rate < 8000 || o->rate > 192000)) return FL_ERR_BAD_ARG;
    if ((o->bits && o->bits != 16 && o->bits != 24 && o->bits != 32) || (o->as_float & ~1)) return FL_ERR_BAD_ARG;
@@ -17,6 +25,9 @@ static int fl_check_options(const fl_options *o) {
    if (o->signal < 0 || o->signal > 2 || o->expect_loss < 0 || o->expect_loss > 100) return FL_ERR_BAD_ARG;
    if (o->downmix < 0 || o->downmix > 2 || o->padding < 0 || o->padding > 0xFFFFFF) return FL_ERR_BAD_ARG;
    if ((o->flac_seektable|o->flac_verify|o->keep_time|o->remove_tags|o->discard_foreign) & ~1) return FL_ERR_BAD_ARG;
+   if (o->ntags < 0 || (o->ntags && !o->tags)) return FL_ERR_BAD_ARG;
+   for (i = 0; i < o->ntags; i++)
+      if (!fl_tag_valid(o->tags[i])) return FL_ERR_BAD_ARG;
    if (o->serialno < -1 || o->serialno > 4294967295LL || o->search < 0 || o->search > 1<<30) return FL_ERR_BAD_ARG;
    return FL_OK;
 }

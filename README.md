@@ -98,6 +98,7 @@ flapus -f music.flac music.flac               # recompress in place
 flapus --level 8 music.flac                   # the same without naming the output
 flapus --rate 48000 music.opus music48k.wav
 flapus --delete-input-file music.wav music.flac   # remove music.wav after success
+flapus -T "ARTIST=Someone" -T "TITLE=Song" --picture cover.jpg music.wav music.flac
 ffmpeg -i video.mkv -f wav - | flapus - audio.opus   # read from stdin
 flapus --format wav music.flac - | lame - music.mp3  # write to stdout
 ```
@@ -156,6 +157,22 @@ unchanged; converted to another file, its output is written anyway. An output th
 symbolic link or has several hard links is not replaced: the result is copied into the
 file it links to, so the links stay. A device or pipe, such as `/dev/null`, a FIFO or
 `NUL`, is written directly like stdout, also without `-f`.
+
+**Tag options** (FLAC and Opus output)
+
+- `-T NAME=VALUE` or `--tag NAME=VALUE` adds a tag, as with flac. It replaces the input's
+  tags of the same name (in any case); several of the same name are all written. With an
+  empty value (`-T COMMENT=`) the tag is not written, but still removes the input's tags of
+  that name.
+- `--tag-from-file NAME=FILE` adds a tag with the contents of FILE (such as lyrics). A
+  UTF-8 byte order mark is left out; a file that is not UTF-8 is read as the ANSI code page
+  on Windows and as Latin-1 elsewhere.
+- `--picture SPEC` adds a picture, with SPEC as with flac: just the file (a front cover,
+  type 3), or `TYPE|MIME|DESCRIPTION|WIDTHxHEIGHTxDEPTH[/COLORS]|FILE`, where every field
+  but FILE may be empty. The MIME type and the size are read from PNG, JPEG and GIF files.
+  The input's pictures stay.
+- Names are ASCII without `=`; values on the command line are UTF-8 (on Windows taken
+  from the Unicode command line). `--remove-tags` removes only the input's tags.
 
 **FLAC output options**
 
@@ -294,7 +311,9 @@ opt.bitrate = 64000;                /* used for Opus output */
 int err = fl_convert_file("in.flac", "out.opus", &opt);
 ```
 
-`opt.discard_foreign` (leave out foreign metadata) is explained in `src/api.h`.
+Tags to add (`opt.tags`, `opt.ntags`, the same rules as `-T`; `METADATA_BLOCK_PICTURE=`
+with a base64 FLAC picture block adds a picture) and `opt.discard_foreign` are explained in
+`src/api.h`.
 
 Audio in memory (any input format, WAV/FLAC/Opus output):
 
@@ -453,7 +472,6 @@ WAV → FLAC → WAV gives back the same file, byte for byte:
 - AIFF and raw input.
 - Ogg FLAC output.
 - Ambisonics Opus encoding and Opus mapping family 3 decoding.
-- Metadata options for Opus output (title, pictures).
 
 ## Verification
 
