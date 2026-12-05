@@ -669,10 +669,29 @@ static int fl_each_dir(char *d, size_t n, int last_first, int (*f)(char *d, size
    return 0;
 }
 
+/* 1 if path is a folder (or a link to one). */
+static int fl_is_dir(const char *path) {
+#ifdef _WIN32
+   wchar_t *w = fl_widen(path);
+   DWORD a = w ? GetFileAttributesW(w) : GetFileAttributesA(path);
+   free(w);
+   return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
+#elif defined(__unix__) || defined(__APPLE__)
+   struct stat st;
+   return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+#else
+   (void)path;
+   return 1;
+#endif
+}
+
+/* u: where the first folder created ends, and where the last one looked at ends. */
 static int fl_make_one(char *d, size_t at, void *u) {
-   if (fl_file_exists(d)) return 0;
+   size_t *st = (size_t*)u;
+   st[1] = at;
+   if (fl_file_exists(d)) return fl_is_dir(d) ? 0 : -2;
    if (fl_dir_op(d, 1) != 0) return -1;
-   if (!*(size_t*)u) *(size_t*)u = at;
+   if (!st[0]) st[0] = at;
    return 0;
 }
 
@@ -696,18 +715,22 @@ static void fl_remove_dirs(const char *path, size_t first) {
 }
 
 /* Creates the missing folders of the folder that holds the file path. Returns where the
-   first folder created ends in path (0 if none was needed), or -1 if one cannot be created
-   (then the ones created are removed again). */
-static long fl_make_dirs(const char *path) {
-   size_t n = strlen(path), first = 0;
+   first folder created ends in path (0 if none was needed), or -1 if a folder cannot be
+   created and -2 if it is a file; then *bad is where that folder ends in path, and the
+   folders created are removed again. */
+static long fl_make_dirs(const char *path, size_t *bad) {
+   size_t n = strlen(path), st[2] = {0, 0};
    char *d = (char*)malloc(n+1);
    int r;
+   *bad = 0;
    if (!d) return -1;
    memcpy(d, path, n+1);
-   r = fl_each_dir(d, n, 0, fl_make_one, &first);
+   r = fl_each_dir(d, n, 0, fl_make_one, st);
    free(d);
-   if (r) fl_remove_dirs(path, first);
-   return r ? -1 : (long)first;
+   if (!r) return (long)st[0];
+   fl_remove_dirs(path, st[0]);
+   *bad = st[1];
+   return r;
 }
 
 /* Number of bits needed to represent x (0 for x==0). */

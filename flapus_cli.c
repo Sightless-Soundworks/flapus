@@ -592,6 +592,7 @@ static int run(int argc, char **argv) {
    int i, ret, paths, last, silent = 0, force = 0, delete_input = 0, padding_on = 0, to_stdout, in_place;
    const char *in_path, *out_path, *path[2], **optv, **tags;
    long made = 0;
+   size_t bad;
    double d;
    if (argc < 2) {
       usage(stderr);
@@ -803,8 +804,8 @@ static int run(int argc, char **argv) {
       eprintf("Error: --delete-input-file would delete the output, which is the same file\n");
       return 1;
    }
-   if (!to_stdout && !fl_is_device(out_path) && (made = fl_make_dirs(out_path)) < 0) {
-      eprintf("Error: cannot create the folder for %s\n", out_path);
+   if (!to_stdout && !fl_is_device(out_path) && (made = fl_make_dirs(out_path, &bad)) < 0) {
+      eprintf(made == -2 ? "Error: %.*s is a file, not a folder\n" : "Error: cannot create the folder %.*s\n", (int)bad, out_path);
       return 1;
    }
    opt.comment_options = opts[0] ? opts : NULL;
