@@ -398,9 +398,6 @@ typedef unsigned long long fl_u64;
 #define FL_MIN(a,b) ((a) < (b) ? (a) : (b))
 #define FL_MAX(a,b) ((a) > (b) ? (a) : (b))
 #define FL_MAX_RATE 1048575  /* highest sample rate (FLAC STREAMINFO limit) */
-#define IMIN(a,b) ((a) < (b) ? (a) : (b))
-#define IMAX(a,b) ((a) > (b) ? (a) : (b))
-#define FL_COPY(d,s,n) memmove((d), (s), (n)*sizeof(*(d)))
 
 /* UTF-8 paths on Windows. A path that is valid UTF-8 is opened with the wide API, so
    names outside the ANSI code page work. Anything else (a path in the ANSI code page,
@@ -41344,7 +41341,7 @@ static int fl_put_bytes(unsigned char **p, size_t *len, const void *src, size_t 
 static int fl_default_bitrate(int streams, int coupled, fl_i32 rate, double quality) {
    static const double ratio[11] = {1/4., 1/3., 5/12., 1/2., 2/3., 5/6., 1., 7/6., 4/3., 5/3., 2.};
    int r = rate < 44100 ? (int)rate : 48000;
-   int bitrate = ((64000*streams+32000*coupled)*(IMIN(48, IMAX(8, (r+1000)/1000))+16)+32)>>6;
+   int bitrate = ((64000*streams+32000*coupled)*(FL_MIN(48, FL_MAX(8, (r+1000)/1000))+16)+32)>>6;
    if (quality >= 0) {
       int l = (int)quality;
       double sc = quality >= 10 ? 2 : ratio[l]+(ratio[l+1]-ratio[l])*(quality-l);
@@ -41502,7 +41499,7 @@ static int fl_opus_start(fl_sink *s, const fl_format *f) {
    /* opusenc default bitrate and limits */
    bitrate = opt->bitrate > 0 ? opt->bitrate : fl_default_bitrate(streams, coupled, f->rate, opt->quality);
    if (bitrate > 1024000*C || bitrate < 500) return FL_ERR_BAD_ARG;
-   opt->bitrate = IMIN(750000*C, bitrate);
+   opt->bitrate = FL_MIN(750000*C, bitrate);
    o->C = C;
    o->IC = IC;
    o->e = e = (fl_ope*)calloc(1, sizeof(*e));
@@ -41531,7 +41528,7 @@ static int fl_opus_start(fl_sink *s, const fl_format *f) {
       ret = err;
       goto done;
    }
-   fl_msenc_setup(e->st, opt, IMAX(8, IMIN(24, f->container_bits)));
+   fl_msenc_setup(e->st, opt, FL_MAX(8, FL_MIN(24, f->container_bits)));
    e->frame_size_request = e->st->duration;
    e->frame_size = fl_frame_samples(e->frame_size_request);
    {
@@ -41731,7 +41728,7 @@ FLDEF fl_opus_encoder *fl_opus_encoder_create(int channels, const fl_options *op
       free(enc);
       return NULL;
    }
-   opt.bitrate = IMIN(750000*channels, opt.bitrate);
+   opt.bitrate = FL_MIN(750000*channels, opt.bitrate);
    enc->ms = fl_msenc_create(channels, enc->family, &err);
    if (!enc->ms) {
       free(enc);

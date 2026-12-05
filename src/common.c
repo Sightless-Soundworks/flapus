@@ -41,9 +41,6 @@ typedef unsigned long long fl_u64;
 #define FL_MIN(a,b) ((a) < (b) ? (a) : (b))
 #define FL_MAX(a,b) ((a) > (b) ? (a) : (b))
 #define FL_MAX_RATE 1048575  /* highest sample rate (FLAC STREAMINFO limit) */
-#define IMIN(a,b) ((a) < (b) ? (a) : (b))
-#define IMAX(a,b) ((a) > (b) ? (a) : (b))
-#define FL_COPY(d,s,n) memmove((d), (s), (n)*sizeof(*(d)))
 
 /* UTF-8 paths on Windows. A path that is valid UTF-8 is opened with the wide API, so
    names outside the ANSI code page work. Anything else (a path in the ANSI code page,
