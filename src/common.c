@@ -394,6 +394,11 @@ static void fl_put_be32(unsigned char *p, fl_u32 v) {
    p[3] = (unsigned char)v;
 }
 
+static void fl_put_be64(unsigned char *p, fl_u64 v) {
+   fl_put_be32(p, (fl_u32)(v>>32));
+   fl_put_be32(p+4, (fl_u32)v);
+}
+
 /* 1 if s (n bytes) is valid UTF-8. */
 static int fl_is_utf8(const unsigned char *s, size_t n) {
    size_t i = 0, k;

@@ -751,6 +751,11 @@ static void fl_put_be32(unsigned char *p, fl_u32 v) {
    p[3] = (unsigned char)v;
 }
 
+static void fl_put_be64(unsigned char *p, fl_u64 v) {
+   fl_put_be32(p, (fl_u32)(v>>32));
+   fl_put_be32(p+4, (fl_u32)v);
+}
+
 /* 1 if s (n bytes) is valid UTF-8. */
 static int fl_is_utf8(const unsigned char *s, size_t n) {
    size_t i = 0, k;
@@ -38047,10 +38052,64 @@ static int fl_fixed_residual(const fl_i32 *x, int n, int order, int bps, fl_i32 
 }
 
 #ifdef FL_FLAC_AVX2
+/* fl_lpc_sums modes 3 and 4 with 16 sums at a time, as the SSE2 code: into acc, or (u not
+   NULL, shift >= 1) on to the residual u of x as fl_lpc_residual_avx2 makes it, in one pass. */
+static FL_AVX2_FN void fl_lpc_pairs_avx2(const fl_i16 *x16, const fl_i16 *x16l, int n, const fl_i32 *c, int order, int mode,
+                                         fl_i64 *acc, const fl_i32 *x, int shift, fl_u32 *u) {
+   __m256i cv[FL_FLAC_MAX_ORDER/2+1], z = _mm256_setzero_si256();
+   __m128i sh = _mm_cvtsi32_si128(shift);
+   int i, j, np = order/2;
+   for (j = 0; j < np; j++) cv[j] = _mm256_set1_epi32((fl_i32)((fl_u32)(fl_u16)c[2*j+1]<<16|(fl_u16)c[2*j]));
+   if (order&1) cv[np] = _mm256_set1_epi32((fl_i32)(fl_u16)c[order-1]);
+   for (i = order; i < n; i += 16) {
+      __m256i h0 = z, h1 = z, l0 = z, l1 = z, va, vb, v;
+      for (j = 0; j < np; j++) {
+         const fl_i16 *ph = x16+i-1-2*j;
+         va = _mm256_loadu_si256((const __m256i*)ph);
+         vb = _mm256_loadu_si256((const __m256i*)(ph-1));
+         h0 = _mm256_add_epi32(h0, _mm256_madd_epi16(_mm256_unpacklo_epi16(va, vb), cv[j]));
+         h1 = _mm256_add_epi32(h1, _mm256_madd_epi16(_mm256_unpackhi_epi16(va, vb), cv[j]));
+         if (mode == 4) {
+            const fl_i16 *pl = x16l+i-1-2*j;
+            va = _mm256_loadu_si256((const __m256i*)pl);
+            vb = _mm256_loadu_si256((const __m256i*)(pl-1));
+            l0 = _mm256_add_epi32(l0, _mm256_madd_epi16(_mm256_unpacklo_epi16(va, vb), cv[j]));
+            l1 = _mm256_add_epi32(l1, _mm256_madd_epi16(_mm256_unpackhi_epi16(va, vb), cv[j]));
+         }
+      }
+      if (order&1) {
+         va = _mm256_loadu_si256((const __m256i*)(x16+i-order));
+         h0 = _mm256_add_epi32(h0, _mm256_madd_epi16(_mm256_unpacklo_epi16(va, z), cv[np]));
+         h1 = _mm256_add_epi32(h1, _mm256_madd_epi16(_mm256_unpackhi_epi16(va, z), cv[np]));
+         if (mode == 4) {
+            va = _mm256_loadu_si256((const __m256i*)(x16l+i-order));
+            l0 = _mm256_add_epi32(l0, _mm256_madd_epi16(_mm256_unpacklo_epi16(va, z), cv[np]));
+            l1 = _mm256_add_epi32(l1, _mm256_madd_epi16(_mm256_unpackhi_epi16(va, z), cv[np]));
+         }
+      }
+      if (mode == 4) {
+         h0 = _mm256_add_epi32(_mm256_slli_epi32(h0, 15), l0);
+         h1 = _mm256_add_epi32(_mm256_slli_epi32(h1, 15), l1);
+      }
+      /* unpack works per 128-bit lane: h0 holds the sums 0-3 and 8-11, h1 the sums 4-7 and 12-15 */
+      if (u) {
+         v = _mm256_sub_epi32(_mm256_loadu_si256((const __m256i*)(x+i)), _mm256_sra_epi32(_mm256_permute2x128_si256(h0, h1, 0x20), sh));
+         _mm256_storeu_si256((__m256i*)(u+i-order), _mm256_xor_si256(_mm256_slli_epi32(v, 1), _mm256_srai_epi32(v, 31)));
+         v = _mm256_sub_epi32(_mm256_loadu_si256((const __m256i*)(x+i+8)), _mm256_sra_epi32(_mm256_permute2x128_si256(h0, h1, 0x31), sh));
+         _mm256_storeu_si256((__m256i*)(u+i+8-order), _mm256_xor_si256(_mm256_slli_epi32(v, 1), _mm256_srai_epi32(v, 31)));
+      } else {
+         _mm256_storeu_si256((__m256i*)(acc+i), _mm256_cvtepi32_epi64(_mm256_castsi256_si128(h0)));
+         _mm256_storeu_si256((__m256i*)(acc+i+4), _mm256_cvtepi32_epi64(_mm256_castsi256_si128(h1)));
+         _mm256_storeu_si256((__m256i*)(acc+i+8), _mm256_cvtepi32_epi64(_mm256_extracti128_si256(h0, 1)));
+         _mm256_storeu_si256((__m256i*)(acc+i+12), _mm256_cvtepi32_epi64(_mm256_extracti128_si256(h1, 1)));
+      }
+   }
+}
+
 /* fl_lpc_sums modes 1, 3 and 4 with 16 sums at a time (the same sums). */
 static FL_AVX2_FN void fl_lpc_sums_avx2(const double *xd, const fl_i16 *x16, const fl_i16 *x16l, int n, const fl_i32 *c,
                                         int order, int mode, fl_i64 *acc) {
-   int i, j, np = order/2;
+   int i, j;
    if (mode == 1) {
       /* the sums are integers below 2^51: adding 1.5*2^52 puts them in the low bits */
       const __m256d mg = _mm256_set1_pd(6755399441055744.0);
@@ -38071,46 +38130,7 @@ static FL_AVX2_FN void fl_lpc_sums_avx2(const double *xd, const fl_i16 *x16, con
          _mm256_storeu_si256((__m256i*)(acc+i+12), _mm256_sub_epi64(_mm256_castpd_si256(_mm256_add_pd(a3, mg)), mgi));
       }
    } else {
-      /* as the SSE2 code; unpack works per 128-bit lane, so h0 holds the sums 0-3 and
-         8-11, h1 the sums 4-7 and 12-15 */
-      __m256i cv[FL_FLAC_MAX_ORDER/2+1], z = _mm256_setzero_si256();
-      for (j = 0; j < np; j++) cv[j] = _mm256_set1_epi32((fl_i32)((fl_u32)(fl_u16)c[2*j+1]<<16|(fl_u16)c[2*j]));
-      if (order&1) cv[np] = _mm256_set1_epi32((fl_i32)(fl_u16)c[order-1]);
-      for (i = order; i < n; i += 16) {
-         __m256i h0 = z, h1 = z, l0 = z, l1 = z, va, vb;
-         for (j = 0; j < np; j++) {
-            const fl_i16 *ph = x16+i-1-2*j;
-            va = _mm256_loadu_si256((const __m256i*)ph);
-            vb = _mm256_loadu_si256((const __m256i*)(ph-1));
-            h0 = _mm256_add_epi32(h0, _mm256_madd_epi16(_mm256_unpacklo_epi16(va, vb), cv[j]));
-            h1 = _mm256_add_epi32(h1, _mm256_madd_epi16(_mm256_unpackhi_epi16(va, vb), cv[j]));
-            if (mode == 4) {
-               const fl_i16 *pl = x16l+i-1-2*j;
-               va = _mm256_loadu_si256((const __m256i*)pl);
-               vb = _mm256_loadu_si256((const __m256i*)(pl-1));
-               l0 = _mm256_add_epi32(l0, _mm256_madd_epi16(_mm256_unpacklo_epi16(va, vb), cv[j]));
-               l1 = _mm256_add_epi32(l1, _mm256_madd_epi16(_mm256_unpackhi_epi16(va, vb), cv[j]));
-            }
-         }
-         if (order&1) {
-            va = _mm256_loadu_si256((const __m256i*)(x16+i-order));
-            h0 = _mm256_add_epi32(h0, _mm256_madd_epi16(_mm256_unpacklo_epi16(va, z), cv[np]));
-            h1 = _mm256_add_epi32(h1, _mm256_madd_epi16(_mm256_unpackhi_epi16(va, z), cv[np]));
-            if (mode == 4) {
-               va = _mm256_loadu_si256((const __m256i*)(x16l+i-order));
-               l0 = _mm256_add_epi32(l0, _mm256_madd_epi16(_mm256_unpacklo_epi16(va, z), cv[np]));
-               l1 = _mm256_add_epi32(l1, _mm256_madd_epi16(_mm256_unpackhi_epi16(va, z), cv[np]));
-            }
-         }
-         if (mode == 4) {
-            h0 = _mm256_add_epi32(_mm256_slli_epi32(h0, 15), l0);
-            h1 = _mm256_add_epi32(_mm256_slli_epi32(h1, 15), l1);
-         }
-         _mm256_storeu_si256((__m256i*)(acc+i), _mm256_cvtepi32_epi64(_mm256_castsi256_si128(h0)));
-         _mm256_storeu_si256((__m256i*)(acc+i+4), _mm256_cvtepi32_epi64(_mm256_castsi256_si128(h1)));
-         _mm256_storeu_si256((__m256i*)(acc+i+8), _mm256_cvtepi32_epi64(_mm256_extracti128_si256(h0, 1)));
-         _mm256_storeu_si256((__m256i*)(acc+i+12), _mm256_cvtepi32_epi64(_mm256_extracti128_si256(h1, 1)));
-      }
+      fl_lpc_pairs_avx2(x16, x16l, n, c, order, mode, acc, NULL, 0, NULL);
    }
 }
 #endif
@@ -38392,55 +38412,6 @@ static int fl_lpc_residual(const fl_i32 *x, int n, int order, int shift, int mod
    return bad == 0;
 }
 
-#ifdef FL_FLAC_AVX2
-/* fl_lpc_sums_avx2 and fl_lpc_residual_avx2 in one pass, for modes 3 and 4 and shift >= 1
-   (the same values, without acc). */
-static FL_AVX2_FN void fl_lpc_residual_direct_avx2(const fl_i32 *x, const fl_i16 *x16, const fl_i16 *x16l, int n,
-                                                   const fl_i32 *c, int order, int mode, int shift, fl_u32 *u) {
-   __m256i cv[FL_FLAC_MAX_ORDER/2+1], z = _mm256_setzero_si256();
-   __m128i sh = _mm_cvtsi32_si128(shift);
-   int i, j, np = order/2;
-   for (j = 0; j < np; j++) cv[j] = _mm256_set1_epi32((fl_i32)((fl_u32)(fl_u16)c[2*j+1]<<16|(fl_u16)c[2*j]));
-   if (order&1) cv[np] = _mm256_set1_epi32((fl_i32)(fl_u16)c[order-1]);
-   for (i = order; i < n; i += 16) {
-      __m256i h0 = z, h1 = z, l0 = z, l1 = z, va, vb, v;
-      for (j = 0; j < np; j++) {
-         const fl_i16 *ph = x16+i-1-2*j;
-         va = _mm256_loadu_si256((const __m256i*)ph);
-         vb = _mm256_loadu_si256((const __m256i*)(ph-1));
-         h0 = _mm256_add_epi32(h0, _mm256_madd_epi16(_mm256_unpacklo_epi16(va, vb), cv[j]));
-         h1 = _mm256_add_epi32(h1, _mm256_madd_epi16(_mm256_unpackhi_epi16(va, vb), cv[j]));
-         if (mode == 4) {
-            const fl_i16 *pl = x16l+i-1-2*j;
-            va = _mm256_loadu_si256((const __m256i*)pl);
-            vb = _mm256_loadu_si256((const __m256i*)(pl-1));
-            l0 = _mm256_add_epi32(l0, _mm256_madd_epi16(_mm256_unpacklo_epi16(va, vb), cv[j]));
-            l1 = _mm256_add_epi32(l1, _mm256_madd_epi16(_mm256_unpackhi_epi16(va, vb), cv[j]));
-         }
-      }
-      if (order&1) {
-         va = _mm256_loadu_si256((const __m256i*)(x16+i-order));
-         h0 = _mm256_add_epi32(h0, _mm256_madd_epi16(_mm256_unpacklo_epi16(va, z), cv[np]));
-         h1 = _mm256_add_epi32(h1, _mm256_madd_epi16(_mm256_unpackhi_epi16(va, z), cv[np]));
-         if (mode == 4) {
-            va = _mm256_loadu_si256((const __m256i*)(x16l+i-order));
-            l0 = _mm256_add_epi32(l0, _mm256_madd_epi16(_mm256_unpacklo_epi16(va, z), cv[np]));
-            l1 = _mm256_add_epi32(l1, _mm256_madd_epi16(_mm256_unpackhi_epi16(va, z), cv[np]));
-         }
-      }
-      if (mode == 4) {
-         h0 = _mm256_add_epi32(_mm256_slli_epi32(h0, 15), l0);
-         h1 = _mm256_add_epi32(_mm256_slli_epi32(h1, 15), l1);
-      }
-      /* h0 holds the sums 0-3 and 8-11, h1 the sums 4-7 and 12-15 */
-      v = _mm256_sub_epi32(_mm256_loadu_si256((const __m256i*)(x+i)), _mm256_sra_epi32(_mm256_permute2x128_si256(h0, h1, 0x20), sh));
-      _mm256_storeu_si256((__m256i*)(u+i-order), _mm256_xor_si256(_mm256_slli_epi32(v, 1), _mm256_srai_epi32(v, 31)));
-      v = _mm256_sub_epi32(_mm256_loadu_si256((const __m256i*)(x+i+8)), _mm256_sra_epi32(_mm256_permute2x128_si256(h0, h1, 0x31), sh));
-      _mm256_storeu_si256((__m256i*)(u+i+8-order), _mm256_xor_si256(_mm256_slli_epi32(v, 1), _mm256_srai_epi32(v, 31)));
-   }
-}
-#endif
-
 /* Levinson-Durbin: lpc[o-1][0..o-1] for every order o <= max_order; err[o] prediction error. */
 static int fl_levinson(const double *R, int max_order, double lpc[][FL_FLAC_MAX_ORDER], double *err) {
    double a[FL_FLAC_MAX_ORDER+1], t[FL_FLAC_MAX_ORDER+1], e = R[0];
@@ -38637,6 +38608,16 @@ static int fl_cholesky_solve(double phi[][FL_FLAC_MAX_ORDER], const double *psi,
    wt[t]*x[t-1-i]*x[t-1-j] (j <= i), t = order..n-1, in blocks of FL_WCOV_BLOCK samples (wx:
    wt[t]*x[t-1-i] of the block). Each sum is added in 4 lanes (t-order mod 4) and then as
    (0+1)+(2+3), so the C and AVX2 code give the same results. */
+/* wx for the block of len samples from t0, zeros up to L: wt[t]*x[t-1-i] for each i < order. */
+static void fl_wcov_window(const double *x, const double *wt, int t0, int len, int L, int order, double *wx) {
+   int i, m;
+   for (i = 0; i < order; i++) {
+      double *r = wx+i*FL_WCOV_BLOCK;
+      for (m = 0; m < len; m++) r[m] = wt[t0+m]*x[t0+m-1-i];
+      for (; m < L; m++) r[m] = 0;
+   }
+}
+
 #ifdef FL_FLAC_AVX2
 static FL_AVX2_FN void fl_wcov_avx2(const double *x, const double *wt, int n, int order, double *wx,
                                     double phi[][FL_FLAC_MAX_ORDER], double *psi) {
@@ -38646,11 +38627,7 @@ static FL_AVX2_FN void fl_wcov_avx2(const double *x, const double *wt, int n, in
    for (k = 0; k < order*(order+1)/2; k++) ap[k] = _mm256_setzero_pd();
    for (t0 = order; t0 < n; t0 += FL_WCOV_BLOCK) {
       int len = FL_MIN(FL_WCOV_BLOCK, n-t0), L = (len+3)&~3;
-      for (i = 0; i < order; i++) {
-         double *r = wx+i*FL_WCOV_BLOCK;
-         for (m = 0; m < len; m++) r[m] = wt[t0+m]*x[t0+m-1-i];
-         for (; m < L; m++) r[m] = 0;
-      }
+      fl_wcov_window(x, wt, t0, len, L, order, wx);
       for (i = 0, k = 0; i < order; i++) {
          const double *r = wx+i*FL_WCOV_BLOCK;
          __m256d q = aq[i];
@@ -38692,11 +38669,7 @@ static void fl_wcov(const double *x, const double *wt, int n, int order, double 
    memset(aq, 0, sizeof(aq[0])*order);
    for (t0 = order; t0 < n; t0 += FL_WCOV_BLOCK) {
       int len = FL_MIN(FL_WCOV_BLOCK, n-t0), L = (len+3)&~3;
-      for (i = 0; i < order; i++) {
-         double *r = wx+i*FL_WCOV_BLOCK;
-         for (m = 0; m < len; m++) r[m] = wt[t0+m]*x[t0+m-1-i];
-         for (; m < L; m++) r[m] = 0;
-      }
+      fl_wcov_window(x, wt, t0, len, L, order, wx);
       for (i = 0, k = 0; i < order; i++) {
          const double *r = wx+i*FL_WCOV_BLOCK;
          for (m = 0; m < L; m += 4)
@@ -38995,7 +38968,7 @@ static fl_u64 fl_try_lpc(fl_search *s, const fl_i32 *q, int order, int prec, int
    fl_u64 bits = 8+(fl_u64)order*s->bps+4+5+(fl_u64)order*prec;
    int mode = fl_lpc_mode(s->abps, prec, order);
 #ifdef FL_FLAC_AVX2
-   if (w->avx2 && mode >= 3 && shift >= 1) fl_lpc_residual_direct_avx2(s->x, s->x16, s->x16l, s->n, q, order, mode, shift, w->u);
+   if (w->avx2 && mode >= 3 && shift >= 1) fl_lpc_pairs_avx2(s->x16, s->x16l, s->n, q, order, mode, NULL, s->x, shift, w->u);
    else
 #endif
    {
@@ -39791,6 +39764,11 @@ static fl_i64 fl_cue_ms(const char *p, int rate) {
    return (m*60+sec)*rate+(fl_i64)(frac*rate);
 }
 
+/* 1 if track t has the index points it needs: at least one, and on a CD an INDEX 01. */
+static int fl_cue_track_ok(const fl_cue_track *t, const fl_cue_index *idx, int is_cd) {
+   return t->n > 0 && (!is_cd || idx[t->first].number == 1 || (t->n >= 2 && idx[t->first+1].number == 1));
+}
+
 /* The CUESHEET block of the cue sheet text for frames samples per channel, with flac's
    rules: on a CD (fl_cue_is_cd) a lead-in of 2 s and the lead-out track 170, else 255.
    Returns FL_OK with the block in *blk (*len bytes; free it), FL_ERR_ALLOC, or
@@ -39927,7 +39905,7 @@ static int fl_cuesheet_block(const char *text, int rate, int is_cd, fl_i64 frame
          strcpy(t->isrc, f);
          has_isrc = 1;
       } else if (fl_cue_is(f, "TRACK")) {
-         if (t && (t->n == 0 || (is_cd && idx[t->first].number != 1 && (t->n < 2 || idx[t->first+1].number != 1)))) {
+         if (t && !fl_cue_track_ok(t, idx, is_cd)) {
             *why = is_cd ? "previous TRACK must specify at least one INDEX 01" : "previous TRACK must specify at least one INDEX";
             goto done;
          }
@@ -39986,8 +39964,7 @@ static int fl_cuesheet_block(const char *text, int rate, int is_cd, fl_i64 frame
          goto done;
       }
    }
-   if (nt == 0 || tr[nt-1].n == 0 ||
-       (is_cd && idx[tr[nt-1].first].number != 1 && (tr[nt-1].n < 2 || idx[tr[nt-1].first+1].number != 1))) {
+   if (nt == 0 || !fl_cue_track_ok(&tr[nt-1], idx, is_cd)) {
       *why = nt == 0 ? "there must be at least one TRACK command" : is_cd ? "previous TRACK must specify at least one INDEX 01" :
              "previous TRACK must specify at least one INDEX";
       goto done;
@@ -40003,26 +39980,26 @@ static int fl_cuesheet_block(const char *text, int rate, int is_cd, fl_i64 frame
       goto done;
    }
    memcpy(p, catalog, strlen(catalog));
-   for (i = 0; i < 8; i++) p[128+i] = (unsigned char)(lead_in>>(56-8*i));
+   fl_put_be64(p+128, lead_in);
    p[136] = (unsigned char)(is_cd ? 0x80 : 0);
    p[395] = (unsigned char)(nt+1);
    p += 396;
    for (i = 0; i <= nt; i++) {
       fl_cue_track *t = &tr[i];
-      int k, j;
+      int j;
       if (i == nt) {
          memset(t, 0, sizeof(*t));
          t->offset = (fl_u64)frames;
          t->number = out_num;
       }
-      for (k = 0; k < 8; k++) p[k] = (unsigned char)(t->offset>>(56-8*k));
+      fl_put_be64(p, t->offset);
       p[8] = (unsigned char)t->number;
       memcpy(p+9, t->isrc, strlen(t->isrc));
       p[21] = (unsigned char)(t->type<<7|t->pre<<6);
       p[35] = (unsigned char)t->n;
       p += 36;
       for (j = 0; j < t->n; j++, p += 12) {
-         for (k = 0; k < 8; k++) p[k] = (unsigned char)(idx[t->first+j].offset>>(56-8*k));
+         fl_put_be64(p, idx[t->first+j].offset);
          p[8] = (unsigned char)idx[t->first+j].number;
       }
    }
@@ -40337,6 +40314,14 @@ static int fl_use_stereo(const fl_flac_sink *s, int off, int bs) {
 /* Prefix sums of source v for the block at batch position off. */
 static fl_prefix *fl_pf(fl_flac_sink *s, int v, int off) { return &s->pf[off/FL_FLAC_SEGMENT][v]; }
 
+/* The sources of a stereo frame, as fl_pf numbers them: left, right, side, mid. */
+static void fl_stereo_src(const fl_flac_sink *s, const fl_i32 **src) {
+   src[0] = s->buf[0];
+   src[1] = s->buf[1];
+   src[2] = s->side;
+   src[3] = s->mid;
+}
+
 /* Encodes one frame into the worker's bit writer and (with verify) checks it by decoding. */
 static int fl_encode_frame(fl_flac_sink *s, fl_worker *wk, fl_frame_job *job, fl_u64 num) {
    fl_sf sf[8], sfx[4];
@@ -40353,10 +40338,7 @@ static int fl_encode_frame(fl_flac_sink *s, fl_worker *wk, fl_frame_job *job, fl
       fl_u64 costs[4];
       static const int asg[4] = {1, 8, 9, 10}, use[4][2] = {{0, 1}, {0, 2}, {2, 1}, {3, 2}};
       int m = 0, v;
-      src[0] = s->buf[0];
-      src[1] = s->buf[1];
-      src[2] = s->side;
-      src[3] = s->mid;
+      fl_stereo_src(s, src);
       if (s->cfg.one_mode) {
          for (v = 0; v < 4; v++) sfx[v].bits = fl_estimate_channel(&s->cfg, &wk->ws, fl_pf(s, v, off), src[v], off, bs, s->bits+(v == 2));
          for (i = 0; i < 4; i++) costs[i] = sfx[use[i][0]].bits+sfx[use[i][1]].bits;
@@ -40425,10 +40407,7 @@ static fl_u64 fl_block_cost(fl_flac_sink *s, fl_worker *wk, int off, int bs) {
       fl_u64 v[4];
       if (fl_use_stereo(s, off, bs)) {
          const fl_i32 *src[4];
-         src[0] = s->buf[0];
-         src[1] = s->buf[1];
-         src[2] = s->side;
-         src[3] = s->mid;
+         fl_stereo_src(s, src);
          for (c = 0; c < 4; c++) {
             fl_search_subframe(&s->dcfg, &wk->ws, &wk->wc, src[c]+off, bs, s->bits+(c == 2), FL_FU(s, c), fl_pf(s, c, off), off, &sf, NULL);
             v[c] = sf.bits;
@@ -40448,10 +40427,7 @@ static fl_u64 fl_block_cost(fl_flac_sink *s, fl_worker *wk, int off, int bs) {
       const fl_i32 *src[4];
       fl_u64 f2[4];
       int v, m = 0;
-      src[0] = s->buf[0];
-      src[1] = s->buf[1];
-      src[2] = s->side;
-      src[3] = s->mid;
+      fl_stereo_src(s, src);
       for (v = 0; v < 4; v++) {
          const fl_prefix *pf = fl_pf(s, v, off);
          f2[v] = pf->U[2][off-pf->base+bs-2]-pf->U[2][off-pf->base];
@@ -40740,15 +40716,13 @@ static int fl_flacenc_finish(fl_sink *sk) {
    if (fl_out_seek(s->f, s->info_pos) != 0 || fl_out_write(s->f, info, 34) != 34) return FL_ERR_IO;
    if (s->nseek) {
       unsigned char pt[18];
-      int i, k;
+      int i;
       if (fl_out_seek(s->f, s->seek_pos) != 0) return FL_ERR_IO;
       for (i = 0; i < s->nseek; i++) {
          memset(pt, 0, 18);
          if (i < s->seek_fill) {
-            for (k = 0; k < 8; k++) {
-               pt[k] = (unsigned char)(s->seek[3*i]>>(56-8*k));
-               pt[8+k] = (unsigned char)(s->seek[3*i+1]>>(56-8*k));
-            }
+            fl_put_be64(pt, s->seek[3*i]);
+            fl_put_be64(pt+8, s->seek[3*i+1]);
             pt[16] = (unsigned char)(s->seek[3*i+2]>>8);
             pt[17] = (unsigned char)s->seek[3*i+2];
          } else memset(pt, 0xFF, 8);
