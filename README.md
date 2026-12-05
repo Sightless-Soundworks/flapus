@@ -77,6 +77,7 @@ libopus version), the target and the compiler. The version is also `FLAPUS_VERSI
 
 ```bash
 flapus [options] input [output]
+flapus [options] --output-dir DIR input...
 ```
 
 flapus detects the input format from the file content. The output format follows the
@@ -88,6 +89,12 @@ options (for a file name that starts with `-`). Options with a value may also be
 `--name=value`, as with flac (`--picture=cover.jpg`). An output folder that does not exist
 is created, and removed again if the conversion fails.
 
+With `--output-dir DIR`, every file name is an input, and each is converted into DIR under
+its own name with the extension of the output format: `--format`, or else the input's
+format (WAV input needs `--format`). A file that fails is reported (with its name), the
+others are still converted, and flapus then exits with 1. Two inputs that would get the
+same output name are not both written.
+
 ```bash
 flapus music.wav music.flac                   # FLAC subset file (level 5)
 flapus --lax music.wav music.flac             # even smaller, outside the FLAC subset
@@ -98,6 +105,7 @@ flapus old.flac new.flac                      # recompress, tags and pictures ar
 flapus -f music.flac music.flac               # recompress in place
 flapus --level 8 music.flac                   # the same without naming the output
 flapus --rate 48000 music.opus music48k.wav
+flapus --format flac --output-dir flac *.wav       # every WAV file into the folder flac
 flapus --delete-input-file music.wav music.flac   # remove music.wav after success
 flapus -T "ARTIST=Someone" -T "TITLE=Song" --picture cover.jpg music.wav music.flac
 ffmpeg -i video.mkv -f wav - | flapus - audio.opus   # read from stdin

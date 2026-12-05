@@ -40,6 +40,7 @@ static void usage(FILE *f) {
    fprintf(f,
       "flapus - Opus and FLAC encoder/decoder\n"
       "Usage: flapus [options] input [output]\n"
+      "       flapus [options] --output-dir DIR input...\n"
       "       flapus --help | --version\n"
       "  The input format (WAV, FLAC, Ogg FLAC, Ogg Opus) is detected from the file.\n"
       "  The output format follows the extension: .wav, .flac or .opus.\n"
@@ -51,6 +52,8 @@ static void usage(FILE *f) {
       "  value may also be written --name=VALUE.\n"
       "General:\n"
       "      --format F       output format: wav, flac or opus (overrides the extension)\n"
+      "      --output-dir DIR  convert each input into DIR, named after it; the output\n"
+      "                       format is --format, else the input's (WAV needs --format)\n"
       "      --search N       look for the start of the stream up to N KB into the input,\n"
       "                       such as an Opus stream in an exe (default 64)\n"
       "      --padding [N]    free bytes after the tags, so tags can be edited later:\n"
@@ -174,7 +177,7 @@ static const char *const flag_opts[] = {"-h", "--help", "-v", "--version", "-s",
                                         "--downmix-mono", "--downmix-stereo", NULL};
 static const char *const value_opts[] = {"--format", "--level", "--threads", "--rate", "--bits", "--bitrate", "--comp",
                                          "--framesize", "--quality", "--expect-loss", "--padding", "--serial", "--search",
-                                         "-T", "--tag", "--tag-from-file", "--picture", NULL};
+                                         "-T", "--tag", "--tag-from-file", "--picture", "--output-dir", NULL};
 
 /* How many arguments option a takes, 0 or 1 (v: the next argument or NULL), or -1 if a
    is not an option. */
@@ -190,17 +193,13 @@ static int option_args(const char *a, const char *v) {
 
 /* Splits argv into the options with their values (optv, *nopt entries) and the paths, in
    any order. "--" ends the options; "-" is a path. "--name=value" is split at its first '='
-   (in argv itself). Returns the number of paths (0-2), or -1 after an error message. */
+   (in argv itself). Returns the number of paths, or -1 after an error message. */
 static int split_args(int argc, char **argv, const char **optv, int *nopt, const char **path) {
    int i, k, n = 0, only_paths = 0;
    *nopt = 0;
    for (i = 1; i < argc; i++) {
       char *a = argv[i], *eq = a[0] == '-' && a[1] == '-' ? strchr(a, '=') : NULL;
       if (only_paths || a[0] != '-' || a[1] == 0) {
-         if (n == 2) {
-            eprintf("Error: more than two file names: %s\n", a);
-            return -1;
-         }
          path[n++] = a;
       } else if (strcmp(a, "--") == 0) {
          only_paths = 1;
@@ -585,21 +584,203 @@ done:
    return t;
 }
 
+typedef struct {
+   int silent, force, delete_input, padding_on, many;
+   const char *out_dir;
+} cli_settings;
+
+/* Converts in_path to out_path (NULL: onto the input itself, FLAC to FLAC or Opus to Opus).
+   Returns 0, or 1 after an error message. */
+static int convert_one(const char *in_path, const char *out_path, fl_options opt, cli_settings c) {
+   progress_state ps;
+   int ret, to_stdout, in_place;
+   long made = 0;
+   size_t bad;
+   if (!out_path) {
+      /* no output: FLAC to FLAC or Opus to Opus onto the input itself */
+      int ogg = 0, fmt;
+      long long at;
+      if (fl_is_std(in_path)) {
+         eprintf("Error: stdin input needs an output (- for stdout, with --format)\n");
+         return 1;
+      }
+      if ((fmt = input_format(in_path, &opt, &ogg, &at)) == FL_FORMAT_WAV) {
+         eprintf("Error: WAV input needs an output file\n");
+         return 1;
+      }
+      if (fmt < 0) {
+         eprintf("Error: %s\n", fl_error_text(fmt));
+         return 1;
+      }
+      if (fmt == FL_FORMAT_FLAC && ogg) {
+         eprintf("Error: Ogg FLAC input needs an output file (flapus writes native FLAC)\n");
+         return 1;
+      }
+      if (opt.format && opt.format != fmt) {
+         eprintf("Error: without an output file, --format must be the input's format\n");
+         return 1;
+      }
+      opt.format = fmt;
+      out_path = in_path;
+      c.force = 1;  /* the existing output is the input itself */
+   }
+   if (c.padding_on) opt.padding = (opt.format ? opt.format : fl_format_from_name(out_path)) == FL_FORMAT_OPUS ? 512 : 8192;
+   to_stdout = strcmp(out_path, "-") == 0;
+   if (to_stdout && !opt.format) {
+      eprintf("Error: output to stdout needs --format\n");
+      return 1;
+   }
+   if (c.delete_input && strcmp(in_path, "-") == 0) {
+      eprintf("Error: --delete-input-file needs an input file\n");
+      return 1;
+   }
+   if (!to_stdout && !c.force && fl_file_exists(out_path) && !fl_is_device(out_path)) {
+      eprintf("Error: %s exists (use -f to overwrite it)\n", out_path);
+      return 1;
+   }
+   in_place = fl_same_file(in_path, out_path);
+   if (in_place) {
+      /* a stream inside another file (an exe) would replace the whole file */
+      int ogg;
+      long long at;
+      if (input_format(in_path, &opt, &ogg, &at) >= 0 && at > 0) {
+         eprintf("Error: the stream starts %lld bytes into %s, so it needs another output file\n", at, in_path);
+         return 1;
+      }
+   }
+   if (c.delete_input && in_place) {
+      eprintf("Error: --delete-input-file would delete the output, which is the same file\n");
+      return 1;
+   }
+   if (!to_stdout && !fl_is_device(out_path) && (made = fl_make_dirs(out_path, &bad)) < 0) {
+      eprintf(made == -2 ? "Error: %.*s is a file, not a folder\n" : "Error: cannot create the folder %.*s\n", (int)bad, out_path);
+      return 1;
+   }
+   memset(&ps, 0, sizeof(ps));
+   ps.name = strcmp(in_path, "-") == 0 ? "stdin" : in_path;
+   ps.ratio = -1;
+   if (!c.silent) {
+      opt.progress = progress;
+      opt.progress_user = &ps;
+   }
+   ret = fl_convert_file(in_path, out_path, &opt);
+   if (ret != FL_OK && (ret != FL_ERR_CHECKSUM || in_place) && made > 0) fl_remove_dirs(out_path, (size_t)made);
+   if (!c.silent) {
+      if (ret == FL_OK && ps.ratio >= 0 && !to_stdout)
+         eprintf("\r%s: wrote %lld bytes, ratio=%.3f   \n", ps.name, (long long)fl_file_size(out_path), ps.ratio);
+      else if (ret == FL_OK && ps.ratio >= 0) eprintf("\r%s: done, ratio=%.3f   \n", ps.name, ps.ratio);
+      else if (ret == FL_OK) eprintf("\r%s: done              \n", ps.name);
+      else if (ps.shown) eprintf("\n");
+   }
+   if (ret != FL_OK) {
+      int flac_out = (opt.format ? opt.format : fl_format_from_name(out_path)) == FL_FORMAT_FLAC;
+      eprintf("Error: %s%s%s\n", c.many ? in_path : "", c.many ? ": " : "", fl_error_text(ret),
+              ret == FL_ERR_TOO_LARGE ? "; --remove-tags or --discard-foreign-metadata leaves them out" :
+              ret == FL_ERR_UNSUPPORTED && flac_out && opt.as_float ? "; FLAC holds integer samples, so --float is for WAV output" :
+              ret == FL_ERR_UNSUPPORTED && flac_out && !opt.bits && float_input(in_path, &opt) ?
+                 "; FLAC holds integer samples, so float input needs --bits 16, 24 or 32" :
+              ret != FL_ERR_CHECKSUM ? "" : in_place ? " (the input file was left unchanged)" : " (output written anyway)");
+      return 1;
+   }
+   /* only after success, like flac --delete-input-file */
+   if (c.delete_input && fl_remove(in_path) != 0) {
+      eprintf("Error: cannot delete %s\n", in_path);
+      return 1;
+   }
+   return 0;
+}
+
+/* dir and the file name of in, with the extension of fmt instead of its own (a new string,
+   NULL if out of memory). */
+static char *output_name(const char *dir, const char *in, int fmt) {
+   const char *base = in, *dot = NULL, *p, *ext = fmt == FL_FORMAT_WAV ? ".wav" : fmt == FL_FORMAT_FLAC ? ".flac" : ".opus";
+   size_t d = strlen(dir), b;
+   char *o;
+   for (p = in; *p; p++)
+#ifdef _WIN32
+      if (fl_is_sep(*p) || *p == ':') base = p+1;
+#else
+      if (fl_is_sep(*p)) base = p+1;
+#endif
+   for (p = base; *p; p++)
+      if (*p == '.' && p > base) dot = p;
+   b = dot ? (size_t)(dot-base) : strlen(base);
+   if (!(o = (char*)malloc(d+b+strlen(ext)+2))) return NULL;
+   memcpy(o, dir, d);
+#ifdef _WIN32
+   if (d && !fl_is_sep(dir[d-1]) && dir[d-1] != ':') o[d++] = '\\';
+#else
+   if (d && !fl_is_sep(dir[d-1])) o[d++] = '/';
+#endif
+   memcpy(o+d, base, b);
+   strcpy(o+d+b, ext);
+   return o;
+}
+
+/* --output-dir: converts each of the n inputs into c.out_dir. Returns 0, or 1 if one failed
+   (the others are converted all the same). */
+static int convert_all(const char **path, int n, const fl_options *opt, cli_settings c) {
+   char **done = (char**)calloc(n, sizeof(char*));
+   int i, j, ndone = 0, failed = 0;
+   if (!done) {
+      eprintf("Error: out of memory\n");
+      return 1;
+   }
+   for (i = 0; i < n; i++) {
+      fl_options o = *opt;
+      char *out;
+      int ogg, fmt;
+      long long at;
+      if (fl_is_std(path[i])) {
+         eprintf("Error: --output-dir needs input files, not stdin\n");
+         failed = 1;
+         continue;
+      }
+      if ((fmt = input_format(path[i], &o, &ogg, &at)) < 0) {
+         eprintf("Error: %s: %s\n", path[i], fl_error_text(fmt));
+         failed = 1;
+         continue;
+      }
+      if (!o.format && fmt == FL_FORMAT_WAV) {
+         eprintf("Error: %s: WAV input needs --format with --output-dir\n", path[i]);
+         failed = 1;
+         continue;
+      }
+      if (!o.format) o.format = fmt;
+      if (!(out = output_name(c.out_dir, path[i], o.format))) {
+         eprintf("Error: out of memory\n");
+         failed = 1;
+         break;
+      }
+      for (j = 0; j < ndone && strcmp(done[j], out) != 0; j++);
+      if (j < ndone) {
+         eprintf("Error: %s: another input was already written to %s\n", path[i], out);
+         free(out);
+         failed = 1;
+         continue;
+      }
+      done[ndone++] = out;
+      if (convert_one(path[i], out, o, c)) failed = 1;
+   }
+   while (ndone > 0) free(done[--ndone]);
+   free(done);
+   return failed;
+}
+
 static int run(int argc, char **argv) {
    fl_options opt;
    static char opts[256];
-   progress_state ps;
-   int i, ret, paths, last, silent = 0, force = 0, delete_input = 0, padding_on = 0, to_stdout, in_place;
-   const char *in_path, *out_path, *path[2], **optv, **tags;
-   long made = 0;
-   size_t bad;
+   cli_settings c;
+   int i, paths, last;
+   const char **path, **optv, **tags;
    double d;
    if (argc < 2) {
       usage(stderr);
       return 1;
    }
    if (!(optv = (const char**)malloc(sizeof(*optv)*argc)) || !(tags = (const char**)malloc(sizeof(*tags)*argc)) ||
-       (paths = split_args(argc, argv, optv, &last, path)) < 0) return 1;
+       !(path = (const char**)malloc(sizeof(*path)*argc)) || (paths = split_args(argc, argv, optv, &last, path)) < 0) return 1;
+   memset(&c, 0, sizeof(c));
    fl_options_init(&opt);
    opt.tags = tags;
    opt.keep_time = 1;  /* like flac */
@@ -614,13 +795,13 @@ static int run(int argc, char **argv) {
          version();
          return 0;
       } else if (strcmp(a, "-s") == 0 || strcmp(a, "--silent") == 0) {
-         silent = 1;
+         c.silent = 1;
          takes = 0;
       } else if (strcmp(a, "-f") == 0 || strcmp(a, "--force") == 0) {
-         force = 1;
+         c.force = 1;
          takes = 0;
       } else if (strcmp(a, "--delete-input-file") == 0) {
-         delete_input = 1;
+         c.delete_input = 1;
          takes = 0;
       } else if (strcmp(a, "--lax") == 0) {
          opt.flac_lax = 1;
@@ -641,7 +822,7 @@ static int run(int argc, char **argv) {
          opt.discard_foreign = 1;
          takes = 0;
       } else if (strcmp(a, "--padding") == 0 && (!v || !*v || strspn(v, "0123456789") != strlen(v))) {
-         padding_on = 1;  /* without a number: the standard size */
+         c.padding_on = 1;  /* without a number: the standard size */
          takes = 0;
       } else if (strcmp(a, "--no-dither") == 0) {
          opt.dither = 0;
@@ -712,7 +893,9 @@ static int run(int argc, char **argv) {
          ok = get_int(a, v, 0, 100, &opt.expect_loss);
       } else if (strcmp(a, "--padding") == 0) {
          ok = get_int(a, v, 0, 0xFFFFFF, &opt.padding);
-         padding_on = 0;  /* the last --padding counts */
+         c.padding_on = 0;  /* the last --padding counts */
+      } else if (strcmp(a, "--output-dir") == 0) {
+         c.out_dir = v;
       } else if (strcmp(a, "--search") == 0) {
          ok = get_int(a, v, 0, 1<<30, &opt.search);
       } else if (strcmp(a, "--serial") == 0) {
@@ -734,7 +917,8 @@ static int run(int argc, char **argv) {
          if (strcmp(a, "--level") != 0 && strcmp(a, "--threads") != 0 && strcmp(a, "--rate") != 0 &&
              strcmp(a, "--bits") != 0 && strcmp(a, "--format") != 0 && strcmp(a, "--padding") != 0 &&
              strcmp(a, "--serial") != 0 && strcmp(a, "--search") != 0 && strcmp(a, "-T") != 0 &&
-             strcmp(a, "--tag") != 0 && strcmp(a, "--tag-from-file") != 0 && strcmp(a, "--picture") != 0)
+             strcmp(a, "--tag") != 0 && strcmp(a, "--tag-from-file") != 0 && strcmp(a, "--picture") != 0 &&
+             strcmp(a, "--output-dir") != 0)
             note(opts, sizeof(opts), a, v);
          i++;
       }
@@ -743,104 +927,20 @@ static int run(int argc, char **argv) {
       eprintf("Error: no input file (see flapus --help)\n");
       return 1;
    }
-   in_path = path[0];
-   out_path = path[paths-1];
    if (opt.bitrate > 0 && opt.quality >= 0) {
       eprintf("Error: --bitrate and --quality cannot be combined\n");
       return 1;
    }
-   if (paths == 1) {
-      /* no output: FLAC to FLAC or Opus to Opus onto the input itself */
-      int ogg = 0, fmt;
-      long long at;
-      if (fl_is_std(in_path)) {
-         eprintf("Error: stdin input needs an output (- for stdout, with --format)\n");
-         return 1;
-      }
-      if ((fmt = input_format(in_path, &opt, &ogg, &at)) == FL_FORMAT_WAV) {
-         eprintf("Error: WAV input needs an output file\n");
-         return 1;
-      }
-      if (fmt < 0) {
-         eprintf("Error: %s\n", fl_error_text(fmt));
-         return 1;
-      }
-      if (fmt == FL_FORMAT_FLAC && ogg) {
-         eprintf("Error: Ogg FLAC input needs an output file (flapus writes native FLAC)\n");
-         return 1;
-      }
-      if (opt.format && opt.format != fmt) {
-         eprintf("Error: without an output file, --format must be the input's format\n");
-         return 1;
-      }
-      opt.format = fmt;
-      force = 1;  /* the existing output is the input itself */
-   }
-   if (padding_on) opt.padding = (opt.format ? opt.format : fl_format_from_name(out_path)) == FL_FORMAT_OPUS ? 512 : 8192;
-   to_stdout = strcmp(out_path, "-") == 0;
-   if (to_stdout && !opt.format) {
-      eprintf("Error: output to stdout needs --format\n");
-      return 1;
-   }
-   if (delete_input && strcmp(in_path, "-") == 0) {
-      eprintf("Error: --delete-input-file needs an input file\n");
-      return 1;
-   }
-   if (!to_stdout && !force && fl_file_exists(out_path) && !fl_is_device(out_path)) {
-      eprintf("Error: %s exists (use -f to overwrite it)\n", out_path);
-      return 1;
-   }
-   in_place = fl_same_file(in_path, out_path);
-   if (in_place) {
-      /* a stream inside another file (an exe) would replace the whole file */
-      int ogg;
-      long long at;
-      if (input_format(in_path, &opt, &ogg, &at) >= 0 && at > 0) {
-         eprintf("Error: the stream starts %lld bytes into %s, so it needs another output file\n", at, in_path);
-         return 1;
-      }
-   }
-   if (delete_input && in_place) {
-      eprintf("Error: --delete-input-file would delete the output, which is the same file\n");
-      return 1;
-   }
-   if (!to_stdout && !fl_is_device(out_path) && (made = fl_make_dirs(out_path, &bad)) < 0) {
-      eprintf(made == -2 ? "Error: %.*s is a file, not a folder\n" : "Error: cannot create the folder %.*s\n", (int)bad, out_path);
-      return 1;
-   }
    opt.comment_options = opts[0] ? opts : NULL;
-   memset(&ps, 0, sizeof(ps));
-   ps.name = strcmp(in_path, "-") == 0 ? "stdin" : in_path;
-   ps.ratio = -1;
-   if (!silent) {
-      opt.progress = progress;
-      opt.progress_user = &ps;
+   if (c.out_dir) {
+      c.many = paths > 1;
+      return convert_all(path, paths, &opt, c);
    }
-   ret = fl_convert_file(in_path, out_path, &opt);
-   if (ret != FL_OK && (ret != FL_ERR_CHECKSUM || in_place) && made > 0) fl_remove_dirs(out_path, (size_t)made);
-   if (!silent) {
-      if (ret == FL_OK && ps.ratio >= 0 && !to_stdout)
-         eprintf("\r%s: wrote %lld bytes, ratio=%.3f   \n", ps.name, (long long)fl_file_size(out_path), ps.ratio);
-      else if (ret == FL_OK && ps.ratio >= 0) eprintf("\r%s: done, ratio=%.3f   \n", ps.name, ps.ratio);
-      else if (ret == FL_OK) eprintf("\r%s: done              \n", ps.name);
-      else if (ps.shown) eprintf("\n");
-   }
-   if (ret != FL_OK) {
-      int flac_out = (opt.format ? opt.format : fl_format_from_name(out_path)) == FL_FORMAT_FLAC;
-      eprintf("Error: %s%s\n", fl_error_text(ret),
-              ret == FL_ERR_TOO_LARGE ? "; --remove-tags or --discard-foreign-metadata leaves them out" :
-              ret == FL_ERR_UNSUPPORTED && flac_out && opt.as_float ? "; FLAC holds integer samples, so --float is for WAV output" :
-              ret == FL_ERR_UNSUPPORTED && flac_out && !opt.bits && float_input(in_path, &opt) ?
-                 "; FLAC holds integer samples, so float input needs --bits 16, 24 or 32" :
-              ret != FL_ERR_CHECKSUM ? "" : in_place ? " (the input file was left unchanged)" : " (output written anyway)");
+   if (paths > 2) {
+      eprintf("Error: more than two file names: %s (several inputs need --output-dir)\n", path[2]);
       return 1;
    }
-   /* only after success, like flac --delete-input-file */
-   if (delete_input && fl_remove(in_path) != 0) {
-      eprintf("Error: cannot delete %s\n", in_path);
-      return 1;
-   }
-   return 0;
+   return convert_one(path[0], paths == 2 ? path[1] : NULL, opt, c);
 }
 
 #ifdef _WIN32
