@@ -3,8 +3,8 @@ name: libopus
 # Once a week (and on demand from the Actions tab): if libopus main has a newer commit
 # than the submodule third_party/opus, moves the submodule to it, generates
 # src/libopus.c and flapus.h again, pushes that as one commit to the branch
-# libopus-update, opens a pull request from it (or updates the open one) and starts the
-# build workflow there. Nothing is merged or released; that stays with you.
+# libopus-update, opens a pull request from it (or updates the open one), merges it
+# right away, deletes the branch and starts the build workflow on main.
 #
 # The branch belongs to this workflow: for a newer libopus it is pushed again from main,
 # and anything else on it is lost.
@@ -59,18 +59,21 @@ jobs:
           git commit -q -m "libopus $version"
           git push -q -f origin "$BRANCH"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-      # A pull request or push by this workflow's token starts no other workflow; a
-      # workflow_dispatch does, so the build runs on the branch and shows on its commit.
-      - name: Pull request and build
+      # A pull request, merge or push by this workflow's token starts no other
+      # workflow; a workflow_dispatch does, so the build runs on main after the merge.
+      - name: Pull request, merge and build
         if: steps.update.outputs.version != ''
         env:
           VERSION: ${{ steps.update.outputs.version }}
         run: |
           title="libopus $VERSION"
-          body="Moves third_party/opus to libopus $VERSION and generates src/libopus.c and flapus.h again (made by .github/workflows/libopus.yml). Before merging, run test/grid.sh and test/run_dec.sh with reference tools built from this commit (see NOTES.md)."
+          body="Moves third_party/opus to libopus $VERSION and generates src/libopus.c and flapus.h again (made by .github/workflows/libopus.yml, which merges it right away). Afterwards, run test/grid.sh and test/run_dec.sh with reference tools built from this commit (see NOTES.md)."
           if [ -n "$(gh pr list --head "$BRANCH" --state open --json number --jq '.[].number')" ]; then
             gh pr edit "$BRANCH" --title "$title" --body "$body"
           else
             gh pr create --head "$BRANCH" --base "${{ github.event.repository.default_branch }}" --title "$title" --body "$body"
           fi
-          gh workflow run build.yml --ref "$BRANCH"
+          # Only the commit pushed above, not one pushed to the branch in the meantime.
+          gh pr merge "$BRANCH" --merge --match-head-commit "$(git rev-parse HEAD)"
+          git push -q origin --delete "$BRANCH"
+          gh workflow run build.yml --ref "${{ github.event.repository.default_branch }}"
