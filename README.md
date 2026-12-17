@@ -15,25 +15,9 @@ includes FLAC → Opus, Opus → FLAC and FLAC → FLAC (recompression).
 
 Please Note: this tool has been created with the help of AI, so not everything might be perfect. All contributions and feedback are very welcome.
 
-## Installing
-
-Ready-made command line tools for Windows, Linux and macOS are on the
-[releases page](https://github.com/Sightless-Soundworks/flapus/releases).
-
-On Windows, [Scoop](https://scoop.sh) installs and updates flapus from the manifest in
-`bucket/`:
-
-```powershell
-scoop bucket add flapus https://github.com/Sightless-Soundworks/flapus
-scoop install flapus/flapus
-```
-
-`scoop update flapus` then fetches new releases.
-
 ## Folder layout
 
 ```
-bucket/            Scoop manifest (flapus.json)
 flapus.h           the single-file library (generated from src/ and LICENSE)
 flapus_cli.c       command line tool
 src/               library sources (see NOTES.md for the file map)
