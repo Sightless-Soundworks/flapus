@@ -1,0 +1,33 @@
+{
+    "version": "2.3",
+    "description": "Opus and FLAC encoder/decoder: bit-exact Opus (opusenc/opusdec), FLAC tuned for the smallest files",
+    "homepage": "https://github.com/Sightless-Soundworks/flapus",
+    "license": {
+        "identifier": "BSD-3-Clause",
+        "url": "https://github.com/Sightless-Soundworks/flapus/blob/main/LICENSE"
+    },
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/Sightless-Soundworks/flapus/releases/download/V2.3/flapus-windows-x64.exe#/flapus.exe",
+            "hash": "406257aab6246a8e4bc7d415410e8f40bd7d61270907a5cbfefef9dfa30bd9df"
+        },
+        "32bit": {
+            "url": "https://github.com/Sightless-Soundworks/flapus/releases/download/V2.3/flapus-windows-x86.exe#/flapus.exe",
+            "hash": "ece2957da9705e138d3f840bbb4ec987c8f9697b0b16e9826bb9c266a9ab2bcf"
+        }
+    },
+    "bin": "flapus.exe",
+    "checkver": {
+        "github": "https://github.com/Sightless-Soundworks/flapus"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/Sightless-Soundworks/flapus/releases/download/V$version/flapus-windows-x64.exe#/flapus.exe"
+            },
+            "32bit": {
+                "url": "https://github.com/Sightless-Soundworks/flapus/releases/download/V$version/flapus-windows-x86.exe#/flapus.exe"
+            }
+        }
+    }
+}
