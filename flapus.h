@@ -36928,7 +36928,8 @@ static int fl_flac_metadata(fl_format *f, fl_streaminfo *si, int type, const uns
          if (fl_tag_is(f->tags[i], "WAVEFORMATEXTENSIBLE_CHANNEL_MASK")) {
             f->channel_mask = (fl_u32)strtoul(f->tags[i]+34, NULL, 0);
             free(f->tags[i]);
-            f->tags[i--] = f->tags[--f->ntags];
+            memmove(f->tags+i, f->tags+i+1, sizeof(char*)*(--f->ntags-i));
+            i--;
          }
    } else if (type == 6) {
       char *b64 = fl_base64_encode(p, (int)len);
