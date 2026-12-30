@@ -957,32 +957,33 @@ static FL_AVX2_FN void fl_lpc_pairs_avx2(const fl_i16 *x16, const fl_i16 *x16l, 
    for (j = 0; j < np; j++) cv[j] = _mm256_set1_epi32((fl_i32)((fl_u32)(fl_u16)c[2*j+1]<<16|(fl_u16)c[2*j]));
    if (order&1) cv[np] = _mm256_set1_epi32((fl_i32)(fl_u16)c[order-1]);
    for (i = order; i < n; i += 16) {
-      __m256i h0 = z, h1 = z, l0 = z, l1 = z, va, vb, v;
+      __m256i h0 = z, h1 = z, va, vb, v;
       for (j = 0; j < np; j++) {
          const fl_i16 *ph = x16+i-1-2*j;
          va = _mm256_loadu_si256((const __m256i*)ph);
          vb = _mm256_loadu_si256((const __m256i*)(ph-1));
          h0 = _mm256_add_epi32(h0, _mm256_madd_epi16(_mm256_unpacklo_epi16(va, vb), cv[j]));
          h1 = _mm256_add_epi32(h1, _mm256_madd_epi16(_mm256_unpackhi_epi16(va, vb), cv[j]));
-         if (mode == 4) {
+      }
+      if (order&1) {
+         va = _mm256_loadu_si256((const __m256i*)(x16+i-order));
+         h0 = _mm256_add_epi32(h0, _mm256_madd_epi16(_mm256_unpacklo_epi16(va, z), cv[np]));
+         h1 = _mm256_add_epi32(h1, _mm256_madd_epi16(_mm256_unpackhi_epi16(va, z), cv[np]));
+      }
+      if (mode == 4) {
+         __m256i l0 = z, l1 = z;
+         for (j = 0; j < np; j++) {
             const fl_i16 *pl = x16l+i-1-2*j;
             va = _mm256_loadu_si256((const __m256i*)pl);
             vb = _mm256_loadu_si256((const __m256i*)(pl-1));
             l0 = _mm256_add_epi32(l0, _mm256_madd_epi16(_mm256_unpacklo_epi16(va, vb), cv[j]));
             l1 = _mm256_add_epi32(l1, _mm256_madd_epi16(_mm256_unpackhi_epi16(va, vb), cv[j]));
          }
-      }
-      if (order&1) {
-         va = _mm256_loadu_si256((const __m256i*)(x16+i-order));
-         h0 = _mm256_add_epi32(h0, _mm256_madd_epi16(_mm256_unpacklo_epi16(va, z), cv[np]));
-         h1 = _mm256_add_epi32(h1, _mm256_madd_epi16(_mm256_unpackhi_epi16(va, z), cv[np]));
-         if (mode == 4) {
+         if (order&1) {
             va = _mm256_loadu_si256((const __m256i*)(x16l+i-order));
             l0 = _mm256_add_epi32(l0, _mm256_madd_epi16(_mm256_unpacklo_epi16(va, z), cv[np]));
             l1 = _mm256_add_epi32(l1, _mm256_madd_epi16(_mm256_unpackhi_epi16(va, z), cv[np]));
          }
-      }
-      if (mode == 4) {
          h0 = _mm256_add_epi32(_mm256_slli_epi32(h0, 15), l0);
          h1 = _mm256_add_epi32(_mm256_slli_epi32(h1, 15), l1);
       }
@@ -2277,7 +2278,8 @@ static void fl_search_subframe(const fl_flac_cfg *cfg, fl_ws *ws, fl_wcache *wc,
                const double *wv = fl_window_get(wc, n, cfg->subdiv);
                int m = n/d, st = (d == 2 ? c : c/2)*m, h = m/2;
                if (m <= 2*max_order+2 || !wv) continue;
-               for (i = 0; i < m; i++) ws->wx[i] = ws->xd[st+i]*(i < h ? wv[i] : wv[n-m+i]);
+               fl_mul(ws->wx, ws->xd+st, wv, h);
+               fl_mul(ws->wx+h, ws->xd+st+h, wv+n-m+h, m-h);
                fl_autocorr(ws->wx, m, max_order, R, ws->avx2);
             } else {
                if (n/d <= 2*max_order+2) continue;
@@ -2388,6 +2390,16 @@ static void fl_search_subframe(const fl_flac_cfg *cfg, fl_ws *ws, fl_wcache *wc,
    if (wasted) out->bits += wasted;
 }
 
+/* d[i] = x[i]>>sh. */
+static void fl_shift(fl_i32 *d, const fl_i32 *x, int n, int sh) {
+   int i = 0;
+#ifdef FL_FLAC_SSE2
+   __m128i s = _mm_cvtsi32_si128(sh);
+   for (; i+3 < n; i += 4) _mm_storeu_si128((__m128i*)(d+i), _mm_sra_epi32(_mm_loadu_si128((const __m128i*)(x+i)), s));
+#endif
+   for (; i < n; i++) d[i] = x[i]>>sh;
+}
+
 /* Writes a subframe chosen by fl_search_subframe. */
 static void fl_write_subframe(fl_bw *w, const fl_flac_cfg *cfg, fl_ws *ws, const fl_i32 *x0, int n, int bps, const fl_sf *sf) {
    int i, wasted = sf->wasted, order = sf->order, mode;
@@ -2397,7 +2409,7 @@ static void fl_write_subframe(fl_bw *w, const fl_flac_cfg *cfg, fl_ws *ws, const
       fl_bw_put_signed(w, sf->coef[0], bps);
       return;
    }
-   for (i = 0; i < n; i++) x[i] = x0[i]>>wasted;
+   fl_shift(x, x0, n, wasted);
    bps -= wasted;
    fl_bw_put(w, sf->type == 1 ? 1 : sf->type == 2 ? 8+order : 31+order, 7);
    if (wasted) {
@@ -2459,7 +2471,7 @@ static fl_u64 fl_estimate_channel(const fl_flac_cfg *cfg, fl_ws *ws, const fl_pr
       wasted++;
    }
    if (wasted) {
-      for (i = 0; i < n; i++) ws->x[i] = x[i]>>wasted;
+      fl_shift(ws->x, x, n, wasted);
       x = ws->x;
       bps -= wasted;
    }

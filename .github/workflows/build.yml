@@ -120,34 +120,39 @@ jobs:
         shell: pwsh
         run: |
           $env:PATH = "C:\w64devkit\bin;$env:PATH"
-          $allowed = @("CloseHandle", "CreateFileA", "CreateFileW", "CreateThread",
-            "DeleteCriticalSection", "EnterCriticalSection", "GetCPInfo", "GetFileInformationByHandle",
-            "GetFileTime", "GetLastError", "GetModuleHandleA", "GetProcAddress", "GetSystemInfo",
+          $allowed = @("CloseHandle", "CreateDirectoryA", "CreateDirectoryW", "CreateEventA",
+            "CreateFileA", "CreateFileW", "CreateThread", "DeleteCriticalSection",
+            "EnterCriticalSection", "GetConsoleMode", "GetCPInfo", "GetFileAttributesA",
+            "GetFileAttributesW", "GetFileInformationByHandle", "GetFileTime", "GetFileType",
+            "GetLastError", "GetModuleHandleA", "GetProcAddress", "GetStdHandle", "GetSystemInfo",
             "GetSystemTime", "InitializeCriticalSection", "LeaveCriticalSection", "MoveFileExA",
-            "MoveFileExW", "MultiByteToWideChar", "SetFileTime", "SetUnhandledExceptionFilter", "Sleep",
-            "SystemTimeToFileTime", "TlsGetValue", "VirtualProtect", "VirtualQuery",
-            "WaitForSingleObject", "WideCharToMultiByte")
+            "MoveFileExW", "MultiByteToWideChar", "RemoveDirectoryA", "RemoveDirectoryW", "SetEvent",
+            "SetFileTime", "SetUnhandledExceptionFilter", "Sleep", "SystemTimeToFileTime",
+            "TlsGetValue", "VirtualProtect", "VirtualQuery", "WaitForMultipleObjects",
+            "WaitForSingleObject", "WideCharToMultiByte", "WriteConsoleW")
           $crt = @("abort", "_amsg_exit", "atexit", "atof", "atoi", "calloc", "ceil", "_cexit", "clock",
             "_errno", "exit", "fclose", "ferror", "fflush", "fgetpos", "_fileno", "fopen", "fprintf",
             "fputc", "fread", "free", "fseek", "fsetpos", "ftell", "fwrite", "__getmainargs", "_getpid",
             "_initterm", "isdigit", "islower", "isspace", "isupper", "__lc_codepage", "localeconv",
-            "_lock", "malloc", "memcmp", "memcpy", "memmove", "memset", "__p___initenv",
+            "_lock", "malloc", "memchr", "memcmp", "memcpy", "memmove", "memset", "__p___initenv",
             "__p___mb_cur_max", "__p__commode", "__p__fmode", "__p__iob", "puts", "rand", "realloc",
-            "remove", "__set_app_type", "_setmode", "__setusermatherr", "setvbuf", "signal", "strcmp",
-            "strerror", "strlen", "strncmp", "strspn", "strtol", "strtoul", "_unlock", "vfprintf",
-            "wcslen", "_wfopen", "_wremove")
+            "remove", "__set_app_type", "_setmode", "__setusermatherr", "setvbuf", "signal", "strchr",
+            "strcmp", "strcpy", "strcspn", "strerror", "strlen", "strncmp", "strspn", "strtol",
+            "strtoul", "_unlock", "vfprintf", "wcslen", "_wfopen", "_wremove")
           $pe = & objdump -p flapus-windows-${{ matrix.arch }}.exe
           $dll = $null; $dlls = @(); $k32 = @(); $rt = @()
           foreach ($line in $pe) {
             if ($line -match "DLL Name: (\S+)") { $dll = $Matches[1]; $dlls += $dll }
             elseif ($line -match "^\s*$") { $dll = $null }
-            elseif ($line -match "^\s+[0-9a-f]+\s+\d+\s+(\w+)") {
+            # an import: address, ordinal, hint, name
+            elseif ($line -match "^\s+[0-9a-f]+\s+<none>\s+[0-9a-f]+\s+(\w+)") {
               if ($dll -eq "KERNEL32.dll") { $k32 += $Matches[1] }
               elseif ($dll -eq "msvcrt.dll") { $rt += $Matches[1] }
             }
           }
           $sub = [int]($pe | Select-String "MajorSubsystemVersion\s+(\d+)").Matches[0].Groups[1].Value
           Write-Host "DLLs: $($dlls -join ', '); subsystem version $sub.x; $($k32.Count) KERNEL32 and $($rt.Count) msvcrt functions"
+          if (!$k32 -or !$rt) { throw "no imports found in the output of objdump" }
           $bad = @($dlls | Where-Object { $_ -notin "KERNEL32.dll", "msvcrt.dll" })
           if ($bad) { throw "imports other DLLs: $($bad -join ', ')" }
           $bad = @($k32 | Where-Object { $_ -notin $allowed })

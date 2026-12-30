@@ -306,6 +306,8 @@ Speed and output:
   about 7 %.
 - The hill climb changes the prediction sums of one coefficient with AVX2 and takes its
   residuals from the same code as the other candidates: level 8 about 4 % faster.
+- `gcc -O2` vectorizes few loops, so the simple ones that showed in the profile use SSE2
+  intrinsics too. `-O3` gives the same files about 4 % faster at level 8.
 - With `threads` above 1, block costs and frames are computed in parallel (per-thread
   work spaces), and so are the fixed residuals and prefix sums of the sources of a
   segment (one source per thread; they were about 8 % of the time at level 5 with one
