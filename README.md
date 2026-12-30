@@ -36,6 +36,8 @@ gcc -O2 -o flapus flapus_cli.c -pthread -lm     # Linux, macOS (clang works the 
 cl /O2 flapus_cli.c                              # MSVC
 ```
 
+- With `-std=c99` and the like on Linux, include `flapus.h` before any system header in
+  the file that holds the implementation: it asks for the POSIX functions there.
 - Never use `-ffast-math`. Fused multiply-add is turned off by a pragma in the header
   (GCC, Clang, MSVC); with another compiler, turn off floating point contraction
   yourself.

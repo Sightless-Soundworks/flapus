@@ -356,6 +356,12 @@ FLDEF int fl_opus_encode_float(fl_opus_encoder *enc, const float *pcm, unsigned 
 
 /* ======== common.c ======== */
 /* ---- Common types and helpers ---- */
+/* Linux with -std=c99 and the like declares only ISO C: ask for POSIX (lstat) too, before
+   the first system header. */
+#if defined(__linux__) && defined(__STRICT_ANSI__) && !defined(_POSIX_C_SOURCE) && !defined(_XOPEN_SOURCE) && \
+    !defined(_DEFAULT_SOURCE) && !defined(_GNU_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
