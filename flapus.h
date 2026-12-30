@@ -39908,11 +39908,12 @@ static fl_i64 fl_cue_int(const char *s) {
    return v;
 }
 
-/* MM:SS:FF (seconds below 60, CD frames below 75) as a sample number, or -1. */
+/* MM:SS:FF (seconds below 60, CD frames below 75) as a sample number, or -1. Minutes
+   stop below 2^36: the sample number fits in 63 bits. */
 static fl_i64 fl_cue_msf(const char *p, int rate) {
    fl_i64 m = 0;
    int k, sec = 0, fr = 0;
-   for (k = 0; *p >= '0' && *p <= '9' && m < ((fl_i64)1<<40); p++, k++) m = m*10+(*p-'0');
+   for (k = 0; *p >= '0' && *p <= '9' && m < ((fl_i64)1<<32); p++, k++) m = m*10+(*p-'0');
    if (!k || *p++ != ':') return -1;
    for (k = 0; k < 2 && *p >= '0' && *p <= '9'; p++, k++) sec = sec*10+(*p-'0');
    if (!k || *p++ != ':' || sec >= 60) return -1;
@@ -39926,7 +39927,7 @@ static fl_i64 fl_cue_ms(const char *p, int rate) {
    fl_i64 m = 0, sec = 0;
    double frac = 0, scale = 1;
    int k;
-   for (k = 0; *p >= '0' && *p <= '9' && m < ((fl_i64)1<<40); p++, k++) m = m*10+(*p-'0');
+   for (k = 0; *p >= '0' && *p <= '9' && m < ((fl_i64)1<<32); p++, k++) m = m*10+(*p-'0');
    if (!k || *p++ != ':') return -1;
    for (k = 0; *p >= '0' && *p <= '9' && sec < 60; p++, k++) sec = sec*10+(*p-'0');
    if (*p == '.')
