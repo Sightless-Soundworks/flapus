@@ -551,6 +551,7 @@ static int fl_flac_metadata(fl_format *f, fl_streaminfo *si, int type, const uns
       char *b64 = fl_base64_encode(p, (int)len);
       size_t l;
       char *t;
+      int r;
       if (!b64) return FL_ERR_ALLOC;
       l = strlen(b64);
       t = (char*)malloc(l+24);
@@ -560,9 +561,10 @@ static int fl_flac_metadata(fl_format *f, fl_streaminfo *si, int type, const uns
       }
       memcpy(t, "METADATA_BLOCK_PICTURE=", 23);
       memcpy(t+23, b64, l);
-      fl_format_add_tag(f, t, (int)l+23);
+      r = fl_format_add_tag(f, t, (int)l+23);
       free(t);
       free(b64);
+      if (r < 0) return FL_ERR_ALLOC;
    } else if (type != 1 && type != 3 && type != 127) {
       if (fl_format_add_block(f, type, p, (int)len) < 0) return FL_ERR_ALLOC;
    }
