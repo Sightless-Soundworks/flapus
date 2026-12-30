@@ -20,6 +20,9 @@ static size_t mem_read(void *u, void *buf, size_t n) {
    return n;
 }
 
+/* At most 1000 bytes per call, as a socket may give them. */
+static size_t mem_read_short(void *u, void *buf, size_t n) { return mem_read(u, buf, n < 1000 ? n : 1000); }
+
 static size_t mem_write(void *u, const void *buf, size_t n) {
    membuf *m = (membuf*)u;
    if (m->pos+n > m->cap) {
@@ -81,9 +84,9 @@ static int test_reader(const char *path, int exact) {
    int err, i, mode, fails = 0;
    if (fl_read_audio(path, NULL, &ref) != FL_OK) return printf("%s: read error\n", path), 1;
    load(path, &m);
-   for (mode = 0; mode < 3; mode++) {
+   for (mode = 0; mode < 4; mode++) {
       io.user = &m;
-      io.read = mem_read;
+      io.read = mode == 3 ? mem_read_short : mem_read;
       io.write = NULL;
       io.seek = mem_seek;
       m.pos = 0;

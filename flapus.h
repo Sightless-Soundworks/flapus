@@ -34025,10 +34025,14 @@ static size_t fl_inbuf_read(fl_inbuf *b, void *dst, size_t n) {
    if (k) memcpy(dst, b->buf+b->pos, k);
    b->pos += k;
    if (k < n && !b->eof) {
-      size_t r = fl_inbuf_raw(b, (unsigned char*)dst+k, n-k);
-      if (r < n-k) b->eof = 1;
-      b->base += (fl_i64)(b->len+r);
+      b->base += (fl_i64)b->len;
       b->pos = b->len = 0;
+   }
+   /* a read may return less than asked for; only 0 is the end */
+   while (k < n && !b->eof) {
+      size_t r = fl_inbuf_raw(b, (unsigned char*)dst+k, n-k);
+      if (r == 0) b->eof = 1;
+      b->base += (fl_i64)r;
       k += r;
    }
    return k;
@@ -34111,7 +34115,10 @@ static int fl_out_seek(fl_out *o, fl_i64 off) {
 
 /* Reads back output (WAV above 4 GB); 0 if the output cannot be read. */
 static size_t fl_out_read(fl_out *o, void *p, size_t n) {
-   return o->f ? fread(p, 1, n, o->f) : o->io.read ? o->io.read(o->io.user, p, n) : 0;
+   size_t k = 0, r;
+   if (o->f) return fread(p, 1, n, o->f);
+   while (k < n && o->io.read && (r = o->io.read(o->io.user, (unsigned char*)p+k, n-k)) > 0) k += r;
+   return k;
 }
 
 /* Closes the output: FL_OK, or FL_ERR_IO if a write or the close failed. */
