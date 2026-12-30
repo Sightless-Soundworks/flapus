@@ -15,7 +15,7 @@
 #define FL_LN2 0.69314718055994530942  /* the same double as fl_log(2.0) */
 #define FL_SLACK 288   /* extra entries after every sample buffer */
 #define FL_EST_PORDER 4  /* partition order limit of the block cost estimates */
-#define FL_SEARCH_PORDER 6  /* partition order limit of the estimates that compare predictors */
+#define FL_SEARCH_PORDER 5  /* partition order limit of the estimates that compare predictors */
 #define FL_WCOV_BLOCK 128  /* samples per block of fl_wcov */
 #define FL_SCREEN_PARTS 4  /* parts of a block for the energy estimate of window candidates */
 #define FL_MAX_CAND 96     /* window candidates of a subframe: 27 windows, 3 orders each */
