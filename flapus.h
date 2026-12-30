@@ -35943,7 +35943,8 @@ static int fl_drain_resampler(fl_opus_out *w) {
    return FL_OK;
 }
 
-/* opusfile stereo downmix matrices for 3..8 channels (Vorbis order). */
+/* opusfile stereo downmix matrices for 3..8 channels (Vorbis order); 0.336 for 4 channels
+   is opusfile's value. */
 static const float fl_stereo_downmix[6][8][2] = {
    {{0.5858f, 0.0f}, {0.4142f, 0.4142f}, {0.0f, 0.5858f}},
    {{0.4226f, 0.0f}, {0.0f, 0.4226f}, {0.366f, 0.2114f}, {0.2114f, 0.336f}},
@@ -42569,6 +42570,7 @@ FLDEF int fl_convert_file(const char *in_path, const char *out_path, const fl_op
    fl_inbuf in;
    fl_times t;
    int ret, same = 0, in_place;
+   if (!in_path || !out_path) return FL_ERR_BAD_ARG;
    if (opt && (ret = fl_check_options(opt)) != FL_OK) return ret;
    /* before the conversion, which may replace the input */
    memset(&t, 0, sizeof(t));
@@ -42606,6 +42608,7 @@ FLDEF int fl_test_file(const char *path, const fl_options *opt_in) {
    if (opt_in) opt = *opt_in;
    else fl_options_init(&opt);
    opt.strict = 1;
+   if (!path) return FL_ERR_BAD_ARG;
    if ((ret = fl_check_options(&opt)) != FL_OK || (ret = fl_inbuf_open(&in, path)) != FL_OK) return ret;
    memset(&null, 0, sizeof(null));
    null.start = fl_drop_start;
@@ -42659,6 +42662,7 @@ FLDEF int fl_read_audio(const char *path, const fl_options *opt, fl_audio *audio
    fl_inbuf in;
    int ret;
    memset(audio, 0, sizeof(*audio));
+   if (!path) return FL_ERR_BAD_ARG;
    if ((ret = fl_inbuf_open(&in, path)) != FL_OK) return ret;
    return fl_read_all(&in, opt, audio);
 }
@@ -42882,8 +42886,8 @@ static fl_reader *fl_reader_create(fl_reader *r, const fl_options *opt_in, int *
 }
 
 FLDEF fl_reader *fl_reader_open(const char *path, const fl_options *opt, int *error) {
-   fl_reader *r = (fl_reader*)calloc(1, sizeof(*r));
-   int ret = r ? fl_inbuf_open(&r->in, path) : FL_ERR_ALLOC;
+   fl_reader *r = path ? (fl_reader*)calloc(1, sizeof(*r)) : NULL;
+   int ret = !path ? FL_ERR_BAD_ARG : r ? fl_inbuf_open(&r->in, path) : FL_ERR_ALLOC;
    if (ret != FL_OK) {
       if (error) *error = ret;
       free(r);

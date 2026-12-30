@@ -529,7 +529,8 @@ static int fl_drain_resampler(fl_opus_out *w) {
    return FL_OK;
 }
 
-/* opusfile stereo downmix matrices for 3..8 channels (Vorbis order). */
+/* opusfile stereo downmix matrices for 3..8 channels (Vorbis order); 0.336 for 4 channels
+   is opusfile's value. */
 static const float fl_stereo_downmix[6][8][2] = {
    {{0.5858f, 0.0f}, {0.4142f, 0.4142f}, {0.0f, 0.5858f}},
    {{0.4226f, 0.0f}, {0.0f, 0.4226f}, {0.366f, 0.2114f}, {0.2114f, 0.336f}},
