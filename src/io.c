@@ -968,14 +968,16 @@ static int fl_wav_merge_tags(fl_format *f, const fl_wav_tags *t) {
    return FL_OK;
 }
 
+#define FL_WAV_KEEP_MAX 0x7FFFFF00  /* largest chunk kept: a block length is an int */
+
 /* Foreign metadata as flac --keep-foreign-metadata stores it: one APPLICATION block "riff"
    (Wave64: "w64 ") per chunk in file order, the file header first, each chunk whole with
    its pad bytes but of "data" only the header. Adds the block of hdr (hl bytes) and body
-   (n bytes). */
+   (n bytes). A block above 16 MB fits WAV output only: the FLAC sink refuses it. */
 static int fl_wav_add_chunk(fl_format *f, int w64, const unsigned char *hdr, int hl, const unsigned char *body, size_t n) {
    unsigned char *b;
    int ret;
-   if (4+hl+(fl_u64)n > 0xFFFFFF) return FL_ERR_TOO_LARGE;
+   if (n > FL_WAV_KEEP_MAX) return FL_ERR_TOO_LARGE;
    if (!(b = (unsigned char*)malloc(4+hl+n))) return FL_ERR_ALLOC;
    memcpy(b, w64 ? "w64 " : "riff", 4);
    memcpy(b+4, hdr, hl);
@@ -992,7 +994,7 @@ static int fl_wav_keep(fl_inbuf *in, fl_format *f, int w64, const unsigned char 
    int data = known && memcmp(ck, "data", 4) == 0;
    fl_u64 body = data ? 0 : len+pad;
    if (!known || (!data && memcmp(ck, "fmt ", 4) != 0 && (w64 || memcmp(ck, "ds64", 4) != 0))) (*foreign)++;
-   if (body > 0xFFFFFF) return FL_ERR_TOO_LARGE;
+   if (body > FL_WAV_KEEP_MAX) return FL_ERR_TOO_LARGE;
    if (fl_inbuf_need(in, (size_t)body) < 0) return FL_ERR_ALLOC;
    return fl_wav_add_chunk(f, w64, ck, w64 ? 24 : 8, in->buf+in->pos, (size_t)FL_MIN(body, (fl_u64)(in->len-in->pos)));
 }
@@ -1019,8 +1021,10 @@ static int fl_wav_tail(fl_inbuf *in, fl_format *f, int w64, fl_i64 at, fl_i64 en
          pad = (int)(len&1);
       }
       if (memcmp(ck, "data", 4) == 0 || (end >= 0 && fl_inbuf_tell(in)+(fl_i64)len > end)) break;
-      if (len <= 0xFFFFFF && fl_inbuf_need(in, (size_t)len) < 0) return FL_ERR_ALLOC;
-      if (len <= 0xFFFFFF && in->len-in->pos < len) break;  /* cut off */
+      if (len <= (keep ? FL_WAV_KEEP_MAX : 0xFFFFFF)) {
+         if (fl_inbuf_need(in, (size_t)len) < 0) return FL_ERR_ALLOC;
+         if (in->len-in->pos < len) break;  /* cut off */
+      }
       if (keep && (ret = fl_wav_keep(in, f, w64, ck, len, pad, foreign)) != FL_OK) return ret;
       if (!w64 && (ret = fl_wav_chunk_tags(in, ck, len, t)) != FL_OK) return ret;
       fl_inbuf_skip(in, len+pad);

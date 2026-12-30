@@ -2918,6 +2918,8 @@ static int fl_flac_metadata_out(fl_flac_sink *s, const fl_format *f) {
    }
    /* a block length has 24 bits: refuse what does not fit rather than lose it */
    if (ntag && clen > 0xFFFFFF) return FL_ERR_TOO_LARGE;
+   for (i = 0; i < f->nblocks; i++)
+      if (f->blocks[i].len > 0xFFFFFF) return FL_ERR_TOO_LARGE;
    if (s->cuesheet) {
       /* it needs the exact length for the lead-out */
       int line;

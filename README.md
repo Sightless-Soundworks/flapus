@@ -495,8 +495,8 @@ WAV → FLAC → WAV gives back the same file, byte for byte:
 - Chunks after the samples are read only from a file, not from stdin.
 - Opus output cannot hold them. `--discard-foreign-metadata` leaves them out everywhere,
   also from FLAC to FLAC.
-- A chunk above 16 MB does not fit in a FLAC block and stops the conversion
-  (`FL_ERR_TOO_LARGE`), as with flac.
+- A chunk above 16 MB does not fit in a FLAC block and stops a conversion to FLAC
+  (`FL_ERR_TOO_LARGE`), as with flac. WAV output keeps it.
 
 **Not supported**
 
