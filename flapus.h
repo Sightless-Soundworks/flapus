@@ -145,7 +145,8 @@ typedef struct {
                           NULL (default) = none */
    int strict;         /* 1 = damage that decoding otherwise passes over, as opusdec does, is an
                           error FL_ERR_BAD_FILE: an Ogg page with a wrong CRC, missing pages, an
-                          invalid Opus packet; 0 (default) = pass over it */
+                          invalid Opus packet, a WAV file that ends before its data chunk does;
+                          0 (default) = pass over it */
    int keep_time;      /* fl_convert_file: 1 = the output gets the input's modification time, and
                           from FLAC to FLAC or Opus to Opus also its creation time; 0 (default) = not */
    /* Progress during fl_convert_file (NULL = none). done: 0..1 (-1 if the length is unknown),
@@ -34526,6 +34527,7 @@ static int fl_wav_step(fl_source *s, fl_sink *sink) {
       w->pcm[i] = v;
    }
    if (n > 0 && (ret = sink->write(sink, w->pcm, n)) != FL_OK) return ret;
+   if (w->left >= 0 && n < want) s->damaged++;  /* the file ends before its data chunk does */
    if (w->left >= 0) w->left -= n;
    return n < want || want == 0 ? 0 : 1;
 }

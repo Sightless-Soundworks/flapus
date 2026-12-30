@@ -622,6 +622,7 @@ static int fl_wav_step(fl_source *s, fl_sink *sink) {
       w->pcm[i] = v;
    }
    if (n > 0 && (ret = sink->write(sink, w->pcm, n)) != FL_OK) return ret;
+   if (w->left >= 0 && n < want) s->damaged++;  /* the file ends before its data chunk does */
    if (w->left >= 0) w->left -= n;
    return n < want || want == 0 ? 0 : 1;
 }

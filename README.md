@@ -101,7 +101,8 @@ same output name are not both written.
 `-t` (`--test`) decodes every input without writing anything, as `flac -t` does, and shows
 `ok` or the error for each: a FLAC MD5 that differs, damaged or missing frames, and also
 damage that decoding otherwise passes over as opusdec does (Ogg pages with a wrong CRC,
-missing pages, invalid Opus packets). flapus exits with 1 if a file is damaged.
+missing pages, invalid Opus packets) or as flac does (a WAV file that ends before its data
+chunk does). flapus exits with 1 if a file is damaged.
 
 ```bash
 flapus music.wav music.flac                   # FLAC subset file (level 5)
