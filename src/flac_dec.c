@@ -2,6 +2,7 @@
 
 #define FL_FLAC_MAX_BLOCK 65535
 #define FL_FLAC_MAX_FRAME (1<<22)  /* worst case frame (65535 samples, 8 x 33-bit verbatim) fits */
+#define FL_FLAC_RESYNC 16  /* frame headers tried when looking for the next valid frame */
 
 typedef struct {
    int min_block, max_block, rate, channels, bits;
@@ -640,11 +641,15 @@ static int fl_flac_step(fl_source *src, fl_sink *sink) {
    /* a format change, or (at the first frame) a wrong STREAMINFO */
    if (used == 0 && s->d.changed) return s->framed ? FL_ERR_UNSUPPORTED : FL_ERR_BAD_FILE;
    if (used == 0) {
-      /* not a frame: trailing junk (tags) is ignored, a valid frame later means damage */
+      /* not a frame: trailing junk (tags) is ignored; a valid frame later or many frame
+         headers mean damage */
+      fl_frame_hdr h;
       size_t k;
-      for (k = in->pos+1; k+1 < in->len; k++)
-         if (in->buf[k] == 0xFF && (in->buf[k+1]&0xFE) == 0xF8 && fl_flac_decode_frame(&s->d, in->buf+k, in->len-k, &n))
-            return FL_ERR_BAD_FILE;
+      int tries = 0;
+      for (k = in->pos+1; k+1 < in->len; k++) {
+         if (in->buf[k] != 0xFF || (in->buf[k+1]&0xFE) != 0xF8 || fl_flac_frame_header(in->buf+k, in->len-k, &s->d.si, &h) <= 0) continue;
+         if (++tries > FL_FLAC_RESYNC || fl_flac_decode_frame(&s->d, in->buf+k, in->len-k, &n)) return FL_ERR_BAD_FILE;
+      }
       in->pos = in->len;
       fl_flac_end(s);
       return 0;
@@ -654,15 +659,18 @@ static int fl_flac_step(fl_source *src, fl_sink *sink) {
    return 1;
 }
 
-/* The first valid frame within 256 KB from off: its offset and first sample. */
+/* The first valid frame within 256 KB from off: its offset and first sample. Gives up
+   after FL_FLAC_RESYNC frame headers without a valid frame. */
 static int fl_flac_find(fl_flac_src *s, fl_i64 off, fl_i64 *at, fl_i64 *first) {
    fl_inbuf *in = s->in;
+   fl_frame_hdr h;
    size_t r;
-   int n;
+   int n, tries = 0;
    if (fl_inbuf_seek(in, off) != 0 || fl_inbuf_need(in, 1<<18) < 0) return 0;
    for (r = 0; r < (1<<18) && in->pos+r+1 < in->len; r++) {
       const unsigned char *p = in->buf+in->pos+r;
-      if (p[0] != 0xFF || (p[1]&0xFE) != 0xF8) continue;
+      if (p[0] != 0xFF || (p[1]&0xFE) != 0xF8 || fl_flac_frame_header(p, in->len-in->pos-r, &s->d.si, &h) <= 0) continue;
+      if (++tries > FL_FLAC_RESYNC) return 0;
       if (!fl_flac_decode_frame(&s->d, p, in->len-in->pos-r, &n)) {
          /* a large frame may need more input */
          if (in->len-in->pos-r >= FL_FLAC_MAX_FRAME || in->eof) continue;
