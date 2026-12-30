@@ -3,8 +3,9 @@ name: libopus
 # Once a week (and on demand from the Actions tab): if libopus main has a newer commit
 # than the submodule third_party/opus, moves the submodule to it, generates
 # src/libopus.c and flapus.h again, pushes that as one commit to the branch
-# libopus-update, opens a pull request from it (or updates the open one), merges it
-# right away, deletes the branch and starts the build workflow on main.
+# libopus-update, opens a pull request from it (or updates the open one) and runs the
+# build workflow on the branch. If the build passes, it merges the pull request, deletes
+# the branch and starts the build workflow on main; if not, the pull request stays open.
 #
 # The branch belongs to this workflow: for a newer libopus it is pushed again from main,
 # and anything else on it is lost.
@@ -43,8 +44,8 @@ jobs:
           git -C third_party/opus fetch -q --tags origin main:refs/remotes/origin/main
           new=$(git -C third_party/opus rev-parse origin/main)
           if [ "$new" = "$(git rev-parse HEAD:third_party/opus)" ]; then echo "libopus is up to date"; exit 0; fi
-          # The branch has this commit already (its pull request is open, or was closed
-          # without merging): nothing to do.
+          # The branch has this commit already (its pull request is open, after a build
+          # that failed, or was closed without merging): nothing to do.
           if git fetch -q origin "$BRANCH" 2>/dev/null && [ "$new" = "$(git rev-parse FETCH_HEAD:third_party/opus)" ]; then
             echo "$BRANCH already has $new"; exit 0
           fi
@@ -60,20 +61,41 @@ jobs:
           git push -q -f origin "$BRANCH"
           echo "version=$version" >> "$GITHUB_OUTPUT"
       # A pull request, merge or push by this workflow's token starts no other
-      # workflow; a workflow_dispatch does, so the build runs on main after the merge.
-      - name: Pull request, merge and build
+      # workflow; a workflow_dispatch does. So the build is started here: first on the
+      # branch, and after the merge on main.
+      - name: Pull request, build, merge
         if: steps.update.outputs.version != ''
         env:
           VERSION: ${{ steps.update.outputs.version }}
         run: |
           title="libopus $VERSION"
-          body="Moves third_party/opus to libopus $VERSION and generates src/libopus.c and flapus.h again (made by .github/workflows/libopus.yml, which merges it right away). Afterwards, run test/grid.sh and test/run_dec.sh with reference tools built from this commit (see NOTES.md)."
+          body="Moves third_party/opus to libopus $VERSION and generates src/libopus.c and flapus.h again (made by .github/workflows/libopus.yml, which merges it when the build on this branch passes). Afterwards, run test/grid.sh and test/run_dec.sh with reference tools built from this commit (see NOTES.md)."
           if [ -n "$(gh pr list --head "$BRANCH" --state open --json number --jq '.[].number')" ]; then
             gh pr edit "$BRANCH" --title "$title" --body "$body"
           else
             gh pr create --head "$BRANCH" --base "${{ github.event.repository.default_branch }}" --title "$title" --body "$body"
           fi
-          # Only the commit pushed above, not one pushed to the branch in the meantime.
-          gh pr merge "$BRANCH" --merge --match-head-commit "$(git rev-parse HEAD)"
+          sha=$(git rev-parse HEAD)
+          gh workflow run build.yml --ref "$BRANCH"
+          # The run is listed a little after it has been started.
+          run=""
+          for i in $(seq 30); do
+            run=$(gh run list --workflow build.yml --branch "$BRANCH" --event workflow_dispatch --commit "$sha" --limit 1 --json databaseId --jq '.[].databaseId')
+            if [ -n "$run" ]; then break; fi
+            sleep 10
+          done
+          if [ -z "$run" ]; then echo "the build on $BRANCH did not start"; exit 1; fi
+          echo "waiting for build run $run"
+          while :; do
+            state=$(gh run view "$run" --json status,conclusion --jq '.status + " " + .conclusion')
+            case "$state" in completed*) break;; esac
+            sleep 30
+          done
+          if [ "$state" != "completed success" ]; then
+            echo "build run $run: $state; the pull request stays open and nothing is merged"
+            exit 1
+          fi
+          # Only the commit that was built, not one pushed to the branch in the meantime.
+          gh pr merge "$BRANCH" --merge --match-head-commit "$sha"
           git push -q origin --delete "$BRANCH"
           gh workflow run build.yml --ref "${{ github.event.repository.default_branch }}"
