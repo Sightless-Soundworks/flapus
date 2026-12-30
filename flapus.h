@@ -37379,6 +37379,8 @@ static int fl_cpu_avx2(void) {
 #define FL_THREADS 0
 #endif
 #define FL_MAX_THREADS 64
+#define FL_THREAD_STACK (1<<20)  /* pthread stack: the search keeps about 60 KB of arrays on it,
+                                    and musl's default is 128 KB */
 
 /* A pool of threads that stay for the whole encoding: fl_pool_run() runs fn(ctx, t, nt) for
    t = 0..nt-1, t = 0 in the caller. The jobs take their items with fl_pool_next(), so a
@@ -37465,16 +37467,20 @@ static void fl_pool_init(fl_pool *p, int n) {
       }
    }
 #elif FL_THREADS == 2
+   pthread_attr_t attr;
    if (n <= 1) return;
    p->sync = 1;
    pthread_mutex_init(&p->m, NULL);
    pthread_cond_init(&p->go, NULL);
    pthread_cond_init(&p->done, NULL);
+   pthread_attr_init(&attr);
+   pthread_attr_setstacksize(&attr, FL_THREAD_STACK);
    for (; p->size < n; p->size++) {
       p->arg[p->size].p = p;
       p->arg[p->size].t = p->size;
-      if (pthread_create(&p->th[p->size], NULL, fl_pool_main, &p->arg[p->size]) != 0) break;
+      if (pthread_create(&p->th[p->size], &attr, fl_pool_main, &p->arg[p->size]) != 0) break;
    }
+   pthread_attr_destroy(&attr);
 #else
    (void)n;
 #endif
