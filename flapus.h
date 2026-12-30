@@ -39473,7 +39473,7 @@ static void fl_search_subframe(const fl_flac_cfg *cfg, fl_ws *ws, fl_wcache *wc,
          int got, o, pick[3] = {0, 0, 0};
          if (win == 0) {
             const double *wv = fl_window_get(wc, n, cfg->subdiv);
-            if (!wv) continue;
+            if (!wv) break;  /* out of memory: no LPC candidates */
             i = 0;
 #ifdef FL_FLAC_SSE2
             for (; i+1 < n; i += 2) _mm_storeu_pd(ws->wx+i, _mm_mul_pd(_mm_loadu_pd(ws->xd+i), _mm_loadu_pd(wv+i)));
