@@ -225,6 +225,10 @@ lengths up to the maximum) was 99 % of the encoding time, so the search has two 
   costs more blocks, and the first costs next to nothing: 0.03-0.05 % smaller files at
   levels 4-8 in about 1 % less time. 9 of the 53 test files up to 48 kHz grew, by up to
   0.17 %.
+- The blocks of that second pass get the cost from the residual energy first, and those
+  that make the first result dearer by more than 1/16 of their own cost are left out:
+  1-2 % less time at levels 4 and 5 for the same sizes, and up to 14 % on short files
+  with many boundaries.
 
 With the quick estimate the size stayed within 0.01 % of the full set; with the light
 search it grew by 0.07 %, and the search was 3 times faster.

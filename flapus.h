@@ -39827,6 +39827,7 @@ typedef struct {
    char *around;        /* units near a block boundary (refinement) */
    fl_u64 *dp_cost;
    int *dp_from;
+   fl_i64 *pre, *rest;  /* per unit: see fl_dp_rest */
    fl_prefix pf[FL_FLAC_BATCH][8];  /* per segment of the batch and source */
    fl_frame_job *jobs;
    int njobs, seg_len;  /* seg_len: samples of the batch */
@@ -40415,13 +40416,15 @@ static int fl_flacenc_start(fl_sink *sk, const fl_format *f) {
    /* with many threads, several segments at a time give them enough blocks and frames */
    s->batch = FL_MAX(1, FL_MIN(FL_FLAC_BATCH, (s->nthreads+2)/4));
    if (s->cfg.unit) {
-      int M = FL_FLAC_SEGMENT/s->cfg.unit, K = s->cfg.max_block/s->cfg.unit;
+      int M = FL_FLAC_SEGMENT/s->cfg.unit, K = s->cfg.max_block/s->cfg.unit, n = s->batch*M+1;
       s->dp_cost = (fl_u64*)malloc(sizeof(fl_u64)*(M+1));
       s->dp_from = (int*)malloc(sizeof(int)*(M+1));
       s->cost = (fl_u64*)malloc(sizeof(fl_u64)*s->batch*M*K);
       s->cand = (int*)malloc(sizeof(int)*s->batch*M*K);
-      s->around = (char*)malloc(M+1);
-      if (!s->dp_cost || !s->dp_from || !s->cost || !s->cand || !s->around) return FL_ERR_ALLOC;
+      s->around = (char*)malloc(n);
+      s->pre = (fl_i64*)malloc(sizeof(fl_i64)*n);
+      s->rest = (fl_i64*)malloc(sizeof(fl_i64)*n);
+      if (!s->dp_cost || !s->dp_from || !s->cost || !s->cand || !s->around || !s->pre || !s->rest) return FL_ERR_ALLOC;
    }
    s->jobs = (fl_frame_job*)malloc(sizeof(fl_frame_job)*s->batch*(FL_FLAC_SEGMENT/16+2));
    s->wk = (fl_worker*)calloc(s->nthreads, sizeof(fl_worker));
@@ -40666,7 +40669,7 @@ static int fl_dp_first(int K, int i, int k, int refine, int thin) {
    return i%(k == low && k > 1 ? k/2 : low) == 0;
 }
 
-/* Thread body: costs of the candidates. */
+/* Thread body: costs of the candidates that have none yet. */
 static void fl_cost_job(void *ctx, int t, int nt) {
    fl_flac_sink *s = (fl_flac_sink*)ctx;
    int u = s->cfg.unit, K = s->cfg.max_block/u, j;
@@ -40674,7 +40677,7 @@ static void fl_cost_job(void *ctx, int t, int nt) {
    while ((j = fl_pool_next(&s->pool)) < s->ncand) {
       int x = s->cand[j], off = x/K*u, end = FL_MIN(off/FL_FLAC_SEGMENT*FL_FLAC_SEGMENT+FL_FLAC_SEGMENT, s->seg_len);
       int bs = FL_MIN((x%K+1)*u, end-off);
-      s->cost[x] = fl_block_cost(s, &s->wk[t], off, bs);
+      if (s->cost[x] == ~(fl_u64)0) s->cost[x] = fl_block_cost(s, &s->wk[t], off, bs);
    }
 }
 
@@ -40695,6 +40698,23 @@ static void fl_dp_path(fl_flac_sink *s, int g, int M, int K) {
             s->dp_from[i+k] = i;
          }
       }
+}
+
+/* After fl_dp_path, along the cheapest chains: rest[i] = cost from unit i to the end of the
+   segment, pre[i] = cost from its start to unit i minus that of the whole segment. A block
+   with cost c makes the segment pre[i]+c+rest[i+k] dearer. */
+static void fl_dp_rest(fl_flac_sink *s, int g, int M, int K) {
+   int i, k, base = g*(FL_FLAC_SEGMENT/s->cfg.unit);
+   const fl_u64 *cost = s->cost+(size_t)base*K;
+   fl_i64 *rest = s->rest+base;
+   for (i = M-1; i >= 0; i--) {
+      s->pre[base+i] = (fl_i64)(s->dp_cost[i]-s->dp_cost[M]);
+      rest[i] = (fl_i64)1<<60;
+      for (k = 1; k <= K && i+k <= M; k++) {
+         fl_u64 c = cost[(size_t)i*K+k-1];
+         if (c != ~(fl_u64)0) rest[i] = FL_MIN(rest[i], (fl_i64)c+(i+k < M ? rest[i+k] : 0));
+      }
+   }
 }
 
 /* Thread body: the frames of the batch. */
@@ -40811,29 +40831,40 @@ static int fl_flac_process(fl_flac_sink *s, int len) {
             }
       }
       /* with a refinement to follow, the quick estimate costs the first pass from the
-         residual energy; the second pass then costs every block near its boundaries anew */
+         residual energy */
       s->dp_energy = r && !s->cfg.dp_search;
       fl_pool_run(&s->pool, fl_cost_job, s, s->ncand);
       if (r) {
          s->ncand = 0;
          for (g = 0; g < nseg; g++) {
             int M = (FL_MIN(FL_FLAC_SEGMENT, len-g*FL_FLAC_SEGMENT)+u-1)/u;
+            char *around = s->around+g*S;
             fl_dp_path(s, g, M, K);
-            memset(s->around, 0, M+1);
+            memset(around, 0, M+1);
             for (i = M; ; i = from[i]) {
                for (d = -r; d <= r; d++)
-                  if (i+d >= 0 && i+d <= M) s->around[i+d] = 1;
+                  if (i+d >= 0 && i+d <= M) around[i+d] = 1;
                if (!i) break;
             }
-            for (i = 0; i < M*K && s->dp_energy; i++) s->cost[(size_t)g*S*K+i] = ~(fl_u64)0;
             for (i = 0; i < M; i++)
-               for (k = 1; k <= K && i+k <= M && s->around[i]; k++) {
-                  int x = (g*S+i)*K+k-1;
-                  if (s->around[i+k] && s->cost[x] == ~(fl_u64)0) s->cand[s->ncand++] = x;
-               }
+               for (k = 1; k <= K && i+k <= M && around[i]; k++)
+                  if (around[i+k]) s->cand[s->ncand++] = (g*S+i)*K+k-1;
+            if (s->dp_energy) fl_dp_rest(s, g, M, K);
          }
-         s->dp_energy = 0;
-         if (s->ncand) fl_pool_run(&s->pool, fl_cost_job, s, s->ncand);
+         if (s->dp_energy) {
+            /* the energy of these blocks too: those that make the segment dearer by more than
+               1/16 of their own cost are left out, the others are costed anew */
+            fl_pool_run(&s->pool, fl_cost_job, s, s->ncand);
+            for (i = j = 0; i < s->ncand; i++) {
+               int x = s->cand[i], b = x/K, e = b+x%K+1;
+               fl_i64 more = s->pre[b]+(fl_i64)s->cost[x]+(e%S && e*u < len ? s->rest[e] : 0);
+               if (more <= (fl_i64)(s->cost[x]>>4)) s->cand[j++] = x;
+            }
+            s->ncand = j;
+            memset(s->cost, 0xFF, sizeof(fl_u64)*((len+u-1)/u)*K);
+            s->dp_energy = 0;
+         }
+         fl_pool_run(&s->pool, fl_cost_job, s, s->ncand);
       }
       for (g = 0; g < nseg; g++) {
          int M = (FL_MIN(FL_FLAC_SEGMENT, len-g*FL_FLAC_SEGMENT)+u-1)/u, base = g*FL_FLAC_SEGMENT;
@@ -40964,6 +40995,8 @@ static void fl_flacenc_destroy(fl_sink *sk) {
    free(s->cost);
    free(s->cand);
    free(s->around);
+   free(s->pre);
+   free(s->rest);
    free(s->dp_cost);
    free(s->dp_from);
    free(s->jobs);
