@@ -297,7 +297,9 @@ Speed and output:
   checks that such a build gives the same files.
 - The IRLS sums (the weighted covariance matrix) are added in 4 lanes, in blocks of 128
   samples, by the C code and with AVX2 alike, so both give the same coefficients. Level 8
-  became about 20 % faster.
+  became about 20 % faster. AVX2 adds four of the sums at a time, as each addition waits
+  for the one before it in the same sum, and the residual and weights have SSE2 versions:
+  another 6-8 % at levels 6-8.
 - The double prediction sums become integers in the registers (adding 1.5*2^52 is exact
   below 2^51), and with AVX2 the residuals from 64-bit sums are computed 4 at a time.
   That made 24-bit audio about 13 % faster, and CD audio at level 5 (side channel)

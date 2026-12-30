@@ -38794,6 +38794,15 @@ static int fl_cholesky_solve(double phi[][FL_FLAC_MAX_ORDER], const double *psi,
    return 1;
 }
 
+/* d[i] = a[i]*b[i]. */
+static void fl_mul(double *d, const double *a, const double *b, int n) {
+   int i = 0;
+#ifdef FL_FLAC_SSE2
+   for (; i+1 < n; i += 2) _mm_storeu_pd(d+i, _mm_mul_pd(_mm_loadu_pd(a+i), _mm_loadu_pd(b+i)));
+#endif
+   for (; i < n; i++) d[i] = a[i]*b[i];
+}
+
 /* fl_lpc_ls's sums psi[i] = sum wt[t]*x[t-1-i]*x[t] and phi[i][j] = sum
    wt[t]*x[t-1-i]*x[t-1-j] (j <= i), t = order..n-1, in blocks of FL_WCOV_BLOCK samples (wx:
    wt[t]*x[t-1-i] of the block). Each sum is added in 4 lanes (t-order mod 4) and then as
@@ -38803,8 +38812,8 @@ static void fl_wcov_window(const double *x, const double *wt, int t0, int len, i
    int i, m;
    for (i = 0; i < order; i++) {
       double *r = wx+i*FL_WCOV_BLOCK;
-      for (m = 0; m < len; m++) r[m] = wt[t0+m]*x[t0+m-1-i];
-      for (; m < L; m++) r[m] = 0;
+      fl_mul(r, wt+t0, x+t0-1-i, len);
+      for (m = len; m < L; m++) r[m] = 0;
    }
 }
 
@@ -38823,7 +38832,23 @@ static FL_AVX2_FN void fl_wcov_avx2(const double *x, const double *wt, int n, in
          __m256d q = aq[i];
          for (m = 0; m < L; m += 4) q = _mm256_add_pd(q, _mm256_mul_pd(_mm256_loadu_pd(r+m), _mm256_loadu_pd(x+t0+m)));
          aq[i] = q;
-         for (j = 0; j <= i; j++, k++) {
+         /* four sums at a time: each addition waits for the one before it in the same sum */
+         for (j = 0; j+3 <= i; j += 4, k += 4) {
+            const double *xj = x+t0-1-j;
+            __m256d a0 = ap[k], a1 = ap[k+1], a2 = ap[k+2], a3 = ap[k+3];
+            for (m = 0; m < L; m += 4) {
+               __m256d v = _mm256_loadu_pd(r+m);
+               a0 = _mm256_add_pd(a0, _mm256_mul_pd(v, _mm256_loadu_pd(xj+m)));
+               a1 = _mm256_add_pd(a1, _mm256_mul_pd(v, _mm256_loadu_pd(xj+m-1)));
+               a2 = _mm256_add_pd(a2, _mm256_mul_pd(v, _mm256_loadu_pd(xj+m-2)));
+               a3 = _mm256_add_pd(a3, _mm256_mul_pd(v, _mm256_loadu_pd(xj+m-3)));
+            }
+            ap[k] = a0;
+            ap[k+1] = a1;
+            ap[k+2] = a2;
+            ap[k+3] = a3;
+         }
+         for (; j <= i; j++, k++) {
             const double *xj = x+t0-1-j;
             __m256d a = ap[k];
             for (m = 0; m < L; m += 4) a = _mm256_add_pd(a, _mm256_mul_pd(_mm256_loadu_pd(r+m), _mm256_loadu_pd(xj+m)));
@@ -39285,28 +39310,53 @@ static void fl_climb(fl_search *s, int passes) {
    }
 }
 
+/* The absolute residual e[i] of the float predictor for i = order..n-1. */
+static void fl_float_residual(const double *x, int n, const double *a, int order, double *e) {
+   int i = order, j;
+#ifdef FL_FLAC_SSE2
+   const __m128d sign = _mm_set1_pd(-0.0);
+   for (; i+3 < n; i += 4) {
+      __m128d p = _mm_setzero_pd(), q = p;
+      for (j = 0; j < order; j++) {
+         __m128d c = _mm_set1_pd(a[j]);
+         p = _mm_add_pd(p, _mm_mul_pd(c, _mm_loadu_pd(x+i-1-j)));
+         q = _mm_add_pd(q, _mm_mul_pd(c, _mm_loadu_pd(x+i+1-j)));
+      }
+      _mm_storeu_pd(e+i, _mm_andnot_pd(sign, _mm_sub_pd(_mm_loadu_pd(x+i), p)));
+      _mm_storeu_pd(e+i+2, _mm_andnot_pd(sign, _mm_sub_pd(_mm_loadu_pd(x+i+2), q)));
+   }
+#endif
+   for (; i < n; i++) {
+      double p = 0;
+      for (j = 0; j < order; j++) p += a[j]*x[i-1-j];
+      e[i] = fabs(x[i]-p);
+   }
+}
+
 /* Partition-aware IRLS: weights 1/(|e| * mean |e| of its neighbourhood) approximate the
    Rice cost, starting from the given coefficients. Stops after two iterations that bring
    nothing. */
 static void fl_irls(fl_search *s, const double *start, int order, int iters) {
    fl_ws *w = s->ws;
-   int n = s->n, it, i, j, seg = FL_MAX(32, n>>4), miss = 0;
+   int n = s->n, it, i, seg = FL_MAX(32, n>>4), miss = 0;
    double a[FL_FLAC_MAX_ORDER];
    memcpy(a, start, sizeof(double)*order);
    for (it = 0; it < iters && miss < 2; it++) {
       fl_u64 before = s->best_bits;
-      /* residual of the float predictor */
-      for (i = order; i < n; i++) {
-         double p = 0;
-         for (j = 0; j < order; j++) p += a[j]*w->xd[i-1-j];
-         w->e[i] = fabs(w->xd[i]-p);
-      }
+      fl_float_residual(w->xd, n, a, order, w->e);
       for (i = order; i < n; i += seg) {
          int end = FL_MIN(n, i+seg), k;
          double m = 0;
          for (k = i; k < end; k++) m += w->e[k];
          m = m/(end-i)+0.5;
-         for (k = i; k < end; k++) w->wt[k] = 1.0/((w->e[k]+0.5)*m);
+         k = i;
+#ifdef FL_FLAC_SSE2
+         for (; k+1 < end; k += 2) {
+            __m128d v = _mm_mul_pd(_mm_add_pd(_mm_loadu_pd(w->e+k), _mm_set1_pd(0.5)), _mm_set1_pd(m));
+            _mm_storeu_pd(w->wt+k, _mm_div_pd(_mm_set1_pd(1.0), v));
+         }
+#endif
+         for (; k < end; k++) w->wt[k] = 1.0/((w->e[k]+0.5)*m);
       }
       if (!fl_lpc_ls(w->xd, w->wt, n, order, a, w->wcov, w->avx2)) return;
       fl_try_lpc_float(s, a, order, s->cfg->prec_range >= 99 ? 99 : 1);
