@@ -754,7 +754,7 @@ static fl_writer *fl_writer_create(const char *path, const fl_io *io, const fl_i
       return NULL;
    }
    w->channels = info->channels;
-   if (path && !fl_is_std(path)) {
+   if (path && !fl_is_std(path) && !fl_is_device(path)) {
       w->tmp = fl_temp_path(path);
       w->path = (char*)malloc(strlen(path)+1);
       if (!w->tmp || !w->path) {
