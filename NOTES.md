@@ -302,6 +302,8 @@ Speed and output:
   below 2^51), and with AVX2 the residuals from 64-bit sums are computed 4 at a time.
   That made 24-bit audio about 13 % faster, and CD audio at level 5 (side channel)
   about 7 %.
+- The hill climb changes the prediction sums of one coefficient with AVX2 and takes its
+  residuals from the same code as the other candidates: level 8 about 4 % faster.
 - With `threads` above 1, block costs and frames are computed in parallel (per-thread
   work spaces), and so are the fixed residuals and prefix sums of the sources of a
   segment (one source per thread; they were about 8 % of the time at level 5 with one

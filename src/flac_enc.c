@@ -762,7 +762,7 @@ typedef struct {
    fl_i32 *x, *res;
    fl_i16 *x16, *x16l;   /* x in 16-bit parts for fl_lpc_sums (see fl_fill_x16) */
    fl_u32 *u;
-   fl_i64 *acc;
+   fl_i64 *acc, *acc2;
    double *xd, *wx, *wt, *e;
    fl_rice_ws rws;
    fl_rice_plan plan;
@@ -782,6 +782,7 @@ static void fl_ws_free(fl_ws *w) {
    free(w->res);
    free(w->u);
    free(w->acc);
+   free(w->acc2);
    free(w->xd);
    free(w->wx);
    free(w->wt);
@@ -810,6 +811,7 @@ static int fl_ws_alloc(fl_ws *w, int n, int max_porder) {
    w->res = (fl_i32*)malloc(sizeof(fl_i32)*n);
    w->u = (fl_u32*)malloc(sizeof(fl_u32)*n);
    w->acc = (fl_i64*)malloc(sizeof(fl_i64)*n);
+   w->acc2 = (fl_i64*)malloc(sizeof(fl_i64)*n);
    w->xd = (double*)calloc(n, sizeof(double));
    w->wx = (double*)malloc(sizeof(double)*n);
    w->wt = (double*)malloc(sizeof(double)*n);
@@ -823,7 +825,7 @@ static int fl_ws_alloc(fl_ws *w, int n, int max_porder) {
    w->wcov = (double*)malloc(sizeof(double)*FL_FLAC_MAX_ORDER*FL_WCOV_BLOCK);
    w->scov = (double*)malloc(sizeof(double)*FL_SCREEN_PARTS*(FL_FLAC_MAX_ORDER+1)*(FL_FLAC_MAX_ORDER+1));
    w->cand = (double*)malloc(sizeof(double)*FL_MAX_CAND*FL_FLAC_MAX_ORDER);
-   return w->x && w->x16 && w->x16l && w->res && w->u && w->acc && w->xd && w->wx && w->wt && w->e &&
+   return w->x && w->x16 && w->x16l && w->res && w->u && w->acc && w->acc2 && w->xd && w->wx && w->wt && w->e &&
           w->rws.sum && w->rws.umax && w->plan.k && w->ktmp && w->rl && w->rlor && w->wcov && w->scov &&
           w->cand ? 0 : -1;
 }
@@ -1922,11 +1924,36 @@ static fl_u64 fl_try_lpc_float(fl_search *s, const double *lp, int order, int ra
    return fl_try_lpc_float_known(s, lp, order, range, NULL);
 }
 
+#ifdef FL_FLAC_AVX2
+static FL_AVX2_FN void fl_change_coef_avx2(const fl_i64 *acc, const fl_i32 *h, int n, int d, fl_i64 *out) {
+   __m256i dv = _mm256_set1_epi64x(d);
+   int i;
+   for (i = 0; i < n; i += 4) {
+      __m256i v = _mm256_mul_epi32(_mm256_cvtepi32_epi64(_mm_loadu_si128((const __m128i*)(h+i))), dv);
+      _mm256_storeu_si256((__m256i*)(out+i), _mm256_add_epi64(_mm256_loadu_si256((const __m256i*)(acc+i)), v));
+   }
+}
+#endif
+
+/* The prediction sums acc after adding d to the coefficient of the samples h. */
+static void fl_change_coef(const fl_i64 *acc, const fl_i32 *h, int n, int d, fl_i64 *out, int avx2) {
+   int i;
+#ifdef FL_FLAC_AVX2
+   if (avx2) {
+      fl_change_coef_avx2(acc, h, n, d, out);
+      return;
+   }
+#else
+   (void)avx2;
+#endif
+   for (i = 0; i < n; i++) out[i] = acc[i]+(fl_i64)d*h[i];
+}
+
 /* Hill climb on the quantized coefficients of the current best LPC candidate. */
 static void fl_climb(fl_search *s, int passes) {
    fl_ws *w = s->ws;
    int order = s->best.order, prec = s->best.prec, shift = s->best.shift, n = s->n, pass, j, d;
-   int qmax, qmin, kmax = s->bps > 16 ? 30 : 14;
+   int qmax, qmin, kmax = s->bps > 16 ? 30 : 14, mode = fl_lpc_mode(s->abps, prec, order);
    fl_i32 q[FL_FLAC_MAX_ORDER];
    const fl_i32 *x = s->x;
    fl_u64 cur;
@@ -1934,28 +1961,22 @@ static void fl_climb(fl_search *s, int passes) {
    qmax = (1<<(prec-1))-1;
    qmin = -qmax-1;
    memcpy(q, s->best.coef, sizeof(q[0])*order);
-   fl_lpc_sums(x, w->xd, s->x16, s->x16l, n, q, order, fl_lpc_mode(s->abps, prec, order), w->acc, w->avx2);
+   fl_lpc_sums(x, w->xd, s->x16, s->x16l, n, q, order, mode, w->acc, w->avx2);
    cur = s->best_bits;
    for (pass = 0; pass < passes; pass++) {
       int improved = 0;
       for (j = 0; j < order; j++) {
          for (d = -1; d <= 1; d += 2) {
-            int i;
-            fl_i64 bad = 0;
             fl_u64 bits;
             if (q[j]+d > qmax || q[j]+d < qmin) continue;
-            for (i = order; i < n; i++) {
-               fl_i64 v = x[i]-((w->acc[i]+(fl_i64)d*x[i-1-j])>>shift);
-               bad |= (v+0x7FFFFFFF)>>32;
-               w->u[i-order] = fl_zz((fl_i32)v);
-            }
-            if (bad) continue;
+            fl_change_coef(w->acc+order, x+order-1-j, n-order, d, w->acc2+order, w->avx2);
+            if (!fl_lpc_residual(x, n, order, shift, mode, w->acc2, w->u, w->avx2)) continue;
             bits = 8+(fl_u64)order*s->bps+4+5+(fl_u64)order*prec;
             bits += fl_rice_estimate(&w->rws, w->u, n, order, s->porder, kmax, fl_est_limit(cur, bits));
             if (bits < cur) {
                cur = bits;
                q[j] += d;
-               for (i = order; i < n; i++) w->acc[i] += (fl_i64)d*x[i-1-j];
+               memcpy(w->acc+order, w->acc2+order, sizeof(fl_i64)*(n-order));
                improved = 1;
                break;
             }
