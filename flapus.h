@@ -40972,7 +40972,7 @@ struct fl_flac_frame_encoder {
    fl_md5 md5;
    fl_u64 total;
    fl_u32 min_frame, max_frame;
-   int min_block, max_block;
+   int min_block, max_block, last_block;  /* min_block: without the last block, as STREAMINFO counts */
 };
 
 static size_t fl_null_write(void *user, const void *p, size_t n) {
@@ -41044,7 +41044,8 @@ FLDEF int fl_flac_frame_encode(fl_flac_frame_encoder *e, const int *pcm, int fra
    e->total += frames;
    if (job.bytes < e->min_frame) e->min_frame = (fl_u32)job.bytes;
    if (job.bytes > e->max_frame) e->max_frame = (fl_u32)job.bytes;
-   if (!e->min_block || frames < e->min_block) e->min_block = frames;
+   if (e->last_block && (!e->min_block || e->last_block < e->min_block)) e->min_block = e->last_block;
+   e->last_block = frames;
    if (frames > e->max_block) e->max_block = frames;
    return (int)job.bytes;
 }
@@ -41054,7 +41055,7 @@ FLDEF void fl_flac_frame_encoder_streaminfo(const fl_flac_frame_encoder *e, unsi
    fl_md5 m = e->md5;
    unsigned char md5[16];
    fl_md5_final(&m, md5);
-   s->min_block = FL_MAX(16, e->min_block);
+   s->min_block = FL_MAX(16, e->min_block ? e->min_block : e->last_block);
    s->max_block = FL_MAX(16, e->max_block);
    s->min_frame = e->total ? e->min_frame : 0;
    s->max_frame = e->max_frame;
