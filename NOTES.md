@@ -216,6 +216,15 @@ lengths up to the maximum) was 99 % of the encoding time, so the search has two 
   pass: level 5 about 12 % faster, 0.005 % larger files.
 - Then, with `refine` r, every block whose start and end both lie within r units of a
   boundary of the first result, and the dynamic programming once more.
+- With the quick estimate and a refinement, the first pass costs the LPC of a block from
+  its residual energy alone, which the Cholesky factor of the prefix sums gives without a
+  pass over the samples: a Laplacian residual takes about 2 bits per sample more than
+  half the log2 of its energy. The second pass then costs every block near the first
+  result's boundaries with the quick estimate, and its dynamic programming uses those
+  costs only. The first result has about a third more boundaries, so the second pass
+  costs more blocks, and the first costs next to nothing: 0.03-0.05 % smaller files at
+  levels 4-8 in about 1 % less time. 9 of the 53 test files up to 48 kHz grew, by up to
+  0.17 %.
 
 With the quick estimate the size stayed within 0.01 % of the full set; with the light
 search it grew by 0.07 %, and the search was 3 times faster.

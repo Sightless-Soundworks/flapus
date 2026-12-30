@@ -2365,14 +2365,17 @@ static void fl_write_subframe(fl_bw *w, const fl_flac_cfg *cfg, fl_ws *ws, const
    }
 }
 
-/* ---- Quick cost estimate for the block size search ---- */
+/* ---- Quick cost estimate for the block size search ----
+   energy: the LPC is costed from its residual energy alone, without a pass over the block
+   (the first pass of the search). */
 static fl_u64 fl_estimate_channel(const fl_flac_cfg *cfg, fl_ws *ws, const fl_prefix *pf, const fl_i32 *seg, int off,
-                                  int n, int bps) {
+                                  int n, int bps, int energy) {
    const fl_i32 *x = seg+off;
    int po = off-pf->base;  /* off in pf */
    fl_u64 best, b;
    fl_i32 orv = 0;
    int i, max_order = FL_MIN(FL_MIN(cfg->max_order, FL_DP_ORDER), n/2-1), wasted = 0, kmax, eq = 1;
+   int sh = bps > 20 ? bps-20 : 0;  /* the scaling of the prefix sums (fl_prefix_build) */
    int porder = FL_MIN(cfg->max_porder, FL_EST_PORDER), k0 = po/pf->step, k1 = (po+n+pf->step-1)/pf->step;
    /* from the steps of fl_prefix_build: blocks start and end at a step or at the end */
    for (i = k0; i < k1; i++) {
@@ -2435,6 +2438,13 @@ static fl_u64 fl_estimate_channel(const fl_flac_cfg *cfg, fl_ws *ws, const fl_pr
                bo = o;
             }
          }
+      }
+      if (bo && energy) {
+         /* bv has half the log2 of the residual energy per sample (scaled); a Laplacian
+            residual takes about 2 bits more. 17 header bits */
+         double bits = bv+(n-bo)*(sh-wasted+2.0)+17;
+         if (bits < n-bo) bits = n-bo;
+         return FL_MIN(best, (fl_u64)bits)+wasted;
       }
       for (i = bo-1; i >= 0; i--) {
          double v = y[i];
@@ -2517,6 +2527,7 @@ typedef struct {
    fl_worker *wk;
    fl_u64 *cost;        /* block costs: cost[(g*FL_FLAC_SEGMENT/unit+i)*K+k-1] for k units from unit i
                            of segment g of the batch (~0 = none) */
+   int dp_energy;       /* the quick estimate costs by the residual energy (first pass) */
    int *cand, ncand;    /* blocks to cost next, as indexes into cost */
    char *around;        /* units near a block boundary (refinement) */
    fl_u64 *dp_cost;
@@ -3239,7 +3250,7 @@ static int fl_encode_frame(fl_flac_sink *s, fl_worker *wk, fl_frame_job *job, fl
       int m = 0, v;
       fl_stereo_src(s, src);
       if (s->cfg.one_mode) {
-         for (v = 0; v < 4; v++) sfx[v].bits = fl_estimate_channel(&s->cfg, &wk->ws, fl_pf(s, v, off), src[v], off, bs, s->bits+(v == 2));
+         for (v = 0; v < 4; v++) sfx[v].bits = fl_estimate_channel(&s->cfg, &wk->ws, fl_pf(s, v, off), src[v], off, bs, s->bits+(v == 2), 0);
          for (i = 0; i < 4; i++) costs[i] = sfx[use[i][0]].bits+sfx[use[i][1]].bits;
          for (i = 1; i < 4; i++)
             if (costs[i] < costs[m]) m = i;
@@ -3300,7 +3311,7 @@ static int fl_encode_frame(fl_flac_sink *s, fl_worker *wk, fl_frame_job *job, fl
 /* Estimated cost of a block for the block size search. */
 static fl_u64 fl_block_cost(fl_flac_sink *s, fl_worker *wk, int off, int bs) {
    fl_u64 cost = fl_frame_header_bits(bs);
-   int c;
+   int c, en = s->dp_energy;
    if (s->cfg.dp_search) {
       fl_sf sf;
       fl_u64 v[4];
@@ -3335,16 +3346,16 @@ static fl_u64 fl_block_cost(fl_flac_sink *s, fl_worker *wk, int off, int bs) {
          if (f2[use[v][0]]+f2[use[v][1]] < f2[use[m][0]]+f2[use[m][1]]) m = v;
       for (c = 0; c < 2; c++) {
          v = use[m][c];
-         cost += fl_estimate_channel(&s->cfg, &wk->ws, fl_pf(s, v, off), src[v], off, bs, s->bits+(v == 2));
+         cost += fl_estimate_channel(&s->cfg, &wk->ws, fl_pf(s, v, off), src[v], off, bs, s->bits+(v == 2), en);
       }
    } else if (fl_use_stereo(s, off, bs)) {
-      fl_u64 a = fl_estimate_channel(&s->cfg, &wk->ws, fl_pf(s, 0, off), s->buf[0], off, bs, s->bits);
-      fl_u64 b = fl_estimate_channel(&s->cfg, &wk->ws, fl_pf(s, 1, off), s->buf[1], off, bs, s->bits);
-      fl_u64 sc = fl_estimate_channel(&s->cfg, &wk->ws, fl_pf(s, 2, off), s->side, off, bs, s->bits+1);
-      fl_u64 m = fl_estimate_channel(&s->cfg, &wk->ws, fl_pf(s, 3, off), s->mid, off, bs, s->bits);
+      fl_u64 a = fl_estimate_channel(&s->cfg, &wk->ws, fl_pf(s, 0, off), s->buf[0], off, bs, s->bits, en);
+      fl_u64 b = fl_estimate_channel(&s->cfg, &wk->ws, fl_pf(s, 1, off), s->buf[1], off, bs, s->bits, en);
+      fl_u64 sc = fl_estimate_channel(&s->cfg, &wk->ws, fl_pf(s, 2, off), s->side, off, bs, s->bits+1, en);
+      fl_u64 m = fl_estimate_channel(&s->cfg, &wk->ws, fl_pf(s, 3, off), s->mid, off, bs, s->bits, en);
       cost += FL_MIN(FL_MIN(a+b, a+sc), FL_MIN(sc+b, m+sc));
    } else {
-      for (c = 0; c < s->C; c++) cost += fl_estimate_channel(&s->cfg, &wk->ws, fl_pf(s, c, off), s->buf[c], off, bs, s->bits);
+      for (c = 0; c < s->C; c++) cost += fl_estimate_channel(&s->cfg, &wk->ws, fl_pf(s, c, off), s->buf[c], off, bs, s->bits, en);
    }
    return cost;
 }
@@ -3504,6 +3515,9 @@ static int fl_flac_process(fl_flac_sink *s, int len) {
                if (fl_dp_first(K, i, k, r, s->cfg.thin) || i+k == M) s->cand[s->ncand++] = x;
             }
       }
+      /* with a refinement to follow, the quick estimate costs the first pass from the
+         residual energy; the second pass then costs every block near its boundaries anew */
+      s->dp_energy = r && !s->cfg.dp_search;
       fl_pool_run(&s->pool, fl_cost_job, s, s->ncand);
       if (r) {
          s->ncand = 0;
@@ -3516,12 +3530,14 @@ static int fl_flac_process(fl_flac_sink *s, int len) {
                   if (i+d >= 0 && i+d <= M) s->around[i+d] = 1;
                if (!i) break;
             }
+            for (i = 0; i < M*K && s->dp_energy; i++) s->cost[(size_t)g*S*K+i] = ~(fl_u64)0;
             for (i = 0; i < M; i++)
                for (k = 1; k <= K && i+k <= M && s->around[i]; k++) {
                   int x = (g*S+i)*K+k-1;
                   if (s->around[i+k] && s->cost[x] == ~(fl_u64)0) s->cand[s->ncand++] = x;
                }
          }
+         s->dp_energy = 0;
          if (s->ncand) fl_pool_run(&s->pool, fl_cost_job, s, s->ncand);
       }
       for (g = 0; g < nseg; g++) {
