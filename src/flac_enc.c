@@ -2319,7 +2319,7 @@ static void fl_search_subframe(const fl_flac_cfg *cfg, fl_ws *ws, fl_wcache *wc,
 
 /* Writes a subframe chosen by fl_search_subframe. */
 static void fl_write_subframe(fl_bw *w, const fl_flac_cfg *cfg, fl_ws *ws, const fl_i32 *x0, int n, int bps, const fl_sf *sf) {
-   int i, wasted = sf->wasted, order = sf->order;
+   int i, wasted = sf->wasted, order = sf->order, mode;
    fl_i32 *x = ws->x;
    if (sf->type == 0) {
       fl_bw_put(w, 0, 8);
@@ -2344,10 +2344,13 @@ static void fl_write_subframe(fl_bw *w, const fl_flac_cfg *cfg, fl_ws *ws, const
       fl_bw_put(w, sf->prec-1, 4);
       fl_bw_put(w, sf->shift, 5);
       for (i = 0; i < order; i++) fl_bw_put_signed(w, sf->coef[i], sf->prec);
-      for (i = 0; i < n; i++) ws->xd[i] = x[i];
-      fl_fill_x16(ws, x, n, bps);
-      fl_lpc_sums(x, ws->xd, ws->x16, ws->x16l, n, sf->coef, order, fl_lpc_mode(bps, sf->prec, order), ws->acc, ws->avx2);
-      fl_lpc_residual(x, n, order, sf->shift, fl_lpc_mode(bps, sf->prec, order), ws->acc, ws->u, ws->avx2);
+      /* only the copies of x that this mode reads, and u only for a new plan */
+      mode = fl_lpc_mode(bps, sf->prec, order);
+      if (mode == 1)
+         for (i = 0; i < n; i++) ws->xd[i] = x[i];
+      else if (mode >= 3) fl_fill_x16(ws, x, n, bps);
+      fl_lpc_sums(x, ws->xd, ws->x16, ws->x16l, n, sf->coef, order, mode, ws->acc, ws->avx2);
+      if (!sf->k) fl_lpc_residual(x, n, order, sf->shift, mode, ws->acc, ws->u, ws->avx2);
       for (i = order; i < n; i++) ws->res[i] = (fl_i32)(x[i]-(ws->acc[i]>>sf->shift));
    }
    if (sf->k) {
